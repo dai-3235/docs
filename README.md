@@ -40,6 +40,17 @@ Every section has a stored embedding, so similarity needs no model download. In 
 
 Posts support tags (`/blog/tags/<tag>/`), a sticky table of contents with scroll tracking, a reading progress bar, copy buttons on code, share links, previous and next links, an RSS feed (`/rss.xml`) and generated social cards (`/og/<post>.png`).
 
+## Protected posts
+
+Add `protected: true` to a blog post's front matter to put a password in front of it. Every other post is unaffected.
+
+- The build encrypts that post's title, description and body (`scripts/protect-pages.mjs`, AES-GCM with a key derived from the password). The browser decrypts it after you type the password.
+- The post is left out of the home page, blog list, tag pages, previous and next links, RSS, search, the sitemap and social images, and asks search engines not to index it. Open it by its URL, `/docs/blog/<file-name>/`.
+- The password is `000000` unless `PROTECT_PASSWORD` is set when building.
+- **This only keeps casual visitors out.** The source file is readable in this public repo, the file name is part of the URL, images are not encrypted, and a six-digit password can be guessed. Do not use it for anything sensitive.
+- `npm run dev` shows protected posts without the password. Use `npm run build && npm run preview` to see the lock.
+- Text, headings, code and Mermaid diagrams work in a protected post. Interactive React components do not. Starlight docs pages cannot be protected yet.
+
 ## Stack
 
 Astro 7 with Starlight, MDX and `astro-icon` (Lucide icons). Design tokens (type scale, spacing, radii, shadows, motion) live in `src/styles/tokens.css`. Code blocks use Expressive Code with the Tokyo Night theme, line numbers and collapsible sections. Markdown gets GitHub-style alerts (`> [!NOTE]`) and external-link marking. Diagrams use Mermaid with the ELK layout engine and `@panzoom/panzoom` for the viewer. Scroll animation uses Motion. `starlight-links-validator` fails the build on broken internal links.
