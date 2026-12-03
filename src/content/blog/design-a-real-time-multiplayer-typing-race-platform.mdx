@@ -18,20 +18,13 @@ import {
 
 Design a real-time multiplayer typing race platform where players can join races, type a shared text prompt simultaneously, and be ranked by speed and accuracy, while spectators can watch live races with real-time progress updates and a leaderboard.
 
-This post is a design, not a report on a running system. The hard parts are a fair start across different networks, a result that cannot be faked or lost, and watching that never slows racing.
+This post is a design, not a report on a running system. The hard parts are a fair start across different networks, a result that cannot be faked or lost, and watching that never slows racing. The decisions in section 2 are settled. Other specific choices are proposals, and the questions still open are listed near the end.
 
 ## 1. Purpose and users
 
-**Owner points**
-
-- A real-time multiplayer typing race platform.
-- Users: players who race, and spectators who watch.
-
-**Draft**
-
 Let people race each other on the same text and trust the result.
 
-| User | Needs | Priority (proposal) |
+| User | Needs | Priority |
 | --- | --- | --- |
 | Player | instant typing feel, a fair start and a fair rank | first |
 | Spectator | live progress that keeps working, even if slightly behind | second |
@@ -39,20 +32,7 @@ Let people race each other on the same text and trust the result.
 
 ## 2. Requirements
 
-**Owner points**
-
-- Players can discover and join races.
-- Players receive a shared prompt and start simultaneously.
-- Players can type prompts and be ranked against speed and accuracy.
-- Participants can watch races with real-time updates.
-- Users can view a leaderboard.
-- Keystrokes are registered quickly during a race (~200ms).
-- Spectating should be highly available (eventually consistent).
-- Races and outcomes should be strongly consistent.
-- Fairness between latency gaps (user A 30ms, user B 200ms).
-- Core entities: Race, Player, Spectator, Leaderboard.
-
-**Draft**
+The core entities are the race, the player, the spectator and the leaderboard.
 
 ### Functional requirements
 
@@ -70,9 +50,9 @@ Let people race each other on the same text and trust the result.
 | --- | --- | --- |
 | Typing feel | your own character appears immediately, drawn by the client | waiting for a server round trip would feel broken |
 | Shared progress | a player's input is visible to others in about 200ms, for players on a reasonable network | a race feels live when you see rivals move; a slow connection cannot be designed away |
-| Result correctness | one writer per race, results committed exactly once | a rank that changes after it is shown destroys trust |
-| Fairness | the same start time, and a bounded credit for upload delay | arrival order alone favors the closer player |
-| Spectating | stays up and may lag; never affects the race | watchers can far outnumber players |
+| Result correctness | races and outcomes are strongly consistent: one writer per race, results committed exactly once | a rank that changes after it is shown destroys trust |
+| Fairness | the same start time, and a bounded credit for upload delay, so that round trips of 30ms and 200ms compete fairly | arrival order alone favors the closer player |
+| Spectating | highly available and eventually consistent; never affects the race | watchers can far outnumber players |
 | Durability | confirmed input survives the loss of one service instance | a crash should pause a race, not erase it |
 | Privacy | only a display name is public | typing rhythm can identify a person |
 
@@ -92,14 +72,6 @@ Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaki
 
 ## 3. The system in one picture
 
-**Owner points**
-
-- Client, gateway, race service (several instances), spectator service.
-- A database, a Redis event stream that holds race state in memory, and Redis pub/sub.
-- Median RTT.
-
-**Draft**
-
 <Workflow client:visible flow={typingRacePlatformFlow} title="The platform" height={430} />
 
 - **Client** removes the typing delay by drawing input locally. It is never trusted for results.
@@ -112,11 +84,11 @@ Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaki
 
 There is no separate leaderboard service, results worker or lock service. The race owner writes results and win counts in one transaction, and the database also holds the lease.
 
-### Corrections to the reference sketch
+### What differs from a common first sketch
 
-A community sketch was the starting point. These are the places this design departs from it.
+A first sketch of this system often looks reasonable and fails in the details. These are the places this design departs from one.
 
-| Reference sketch | This design | Reason |
+| Common first sketch | This design | Reason |
 | --- | --- | --- |
 | One message per keystroke, each accepted or refused | small numbered batches and one cumulative acknowledgement | fewer messages, and retries become safe |
 | The message carries a key | it carries the text typed and its position | phone keyboards, autocorrect and input method editors do not map cleanly to key presses |
@@ -131,14 +103,6 @@ A community sketch was the starting point. These are the places this design depa
 
 ## 4. Data model and stores
 
-**Owner points**
-
-- Race: raceId, startsAt, prompt, status (CREATED, IN PROGRESS, FINISHED), outcome, time (5 mins).
-- User: userId, winCount, other metadata.
-- RaceParticipant: participantId, userId, raceId, joinedAt.
-
-**Draft**
-
 | Record | Key fields | Where | Why |
 | --- | --- | --- | --- |
 | Prompt | promptId, text, language, length | database, cached | reused across races, never edited once used |
@@ -149,15 +113,9 @@ A community sketch was the starting point. These are the places this design depa
 | Applied input | raceId, userId, sequence, position, typed text including mistakes, clientElapsed, arrivalTime, creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
 | Live state | positions, error counts, clock samples, last sequence per player | race service memory | changes too often to write row by row |
 
-Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. The sketch's three states cannot express a closed lobby, the wait for late input or a race that never counted.
+Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. Three states such as created, in progress and finished cannot express a closed lobby, the wait for late input or a race that never counted.
 
 ## 5. The core flow, from start to finish
-
-**Owner points**
-
-- Players join, get a shared prompt, start together, type and are ranked.
-
-**Draft**
 
 ### The life of a race
 
@@ -176,7 +134,7 @@ Every stage change is a conditional update from the expected previous stage, so 
 | Two players take the last seat | the seat count is raised only if below the limit; one join succeeds, the other is told the race is full |
 | Join repeated after a timeout | the unique race and user pair returns the existing seat |
 | Join after the countdown began | refused as a player, offered as a spectator |
-| Too few players at start time | the race is cancelled, or the player is offered a solo run that is not ranked (proposal) |
+| Too few players at start time | the race is cancelled, or the player is offered a solo run that is not ranked |
 | Player closes the tab before the start | the seat is released after a short grace period |
 | Player disconnects while racing | the seat is kept until the time limit; reconnecting returns the confirmed position |
 | Same user in two tabs | the newest connection takes over and the older one is closed |
@@ -195,15 +153,6 @@ Every stage change is a conditional update from the expected previous stage, so 
 | Slow spectator connection | older unsent snapshots are discarded and only the newest is sent |
 
 ## 6. The algorithms, step by step
-
-**Owner points**
-
-- Start simultaneously.
-- Fairness between latency gaps, using median RTT.
-
-**Draft**
-
-Apart from the decisions in section 2, everything in this section is a proposal.
 
 ### A shared start
 
@@ -226,7 +175,7 @@ const earliestBelievable = elapsedAtArrival - allowance;
 const creditedTime = clamp(clientElapsed, earliestBelievable, elapsedAtArrival);
 ```
 
-With the sketch's example, player A has a 30ms round trip and player B 200ms, and both finish at the same instant. Ranked by arrival, B loses by about the difference in upload time, roughly 85ms. With the credit, and a cap high enough to cover B, both are credited about the same time.
+For example, player A has a 30ms round trip and player B 200ms, and both finish at the same instant. Ranked by arrival, B loses by about the difference in upload time, roughly 85ms. With the credit, and a cap high enough to cover B, both are credited about the same time.
 
 - The server measures the round trip itself. A player who delays replies to look slower gains at most the cap.
 - A batch delayed much longer than usual gets only the usual credit. This design accepts that.
@@ -250,17 +199,9 @@ A player must correct every error to finish, so credited time already punishes m
 - A log that copies to its replica after replying can lose the newest entries on failover. Clients therefore keep their input until the race ends, and resend from whatever number the new owner reports.
 - The log keeps every applied batch, mistakes included, with the client time, arrival time and credit applied. Round-trip samples live only in memory, so without the recorded credit a new owner could rank the same race differently, and without the mistakes it would overstate accuracy.
 - The start time is shared between instances, so their clocks must be synchronized. A gap between the old and new owner's clocks would favor input from one side of the takeover. If the gap exceeds a set tolerance, do not rank the race.
-- Input typed during the outage arrives late and receives only the capped credit. If the outage was on the server side and long enough to change places, cancel the race instead of ranking it (proposal).
+- Input typed during the outage arrives late and receives only the capped credit. If the outage was on the server side and long enough to change places, cancel the race instead of ranking it.
 
 ## 7. Read and query paths
-
-**Owner points**
-
-- Discover races.
-- Watch a race.
-- View a leaderboard.
-
-**Draft**
 
 ### Discovering races
 
@@ -281,10 +222,6 @@ There are two. The **race standing** is part of every live snapshot. The **globa
 
 ## 8. Security, abuse and privacy
 
-**Draft**
-
-Everything in this section is a proposal.
-
 | Risk | What the design does | What stays unsolved |
 | --- | --- | --- |
 | Client reports a false finish | the server holds the prompt, checks every character and bounds the time | a program that types like a person |
@@ -300,21 +237,6 @@ Everything in this section is a proposal.
 Guests may race and watch. Only signed-in players appear on the global leaderboard.
 
 ## 9. The API
-
-**Owner points**
-
-```text
-GET  /races?cursor={}&limit={}        -> Race[]
-WS   /races/:raceId/join              -> Race
-     user -> server  sendKeystroke { key, sequenceNumber }
-     server -> user  acknowledgeKeystroke { accepted, reason }
-     server -> user  raceState { status }
-GET  /races/:raceId/spectate          -> race
-     raceState { status }
-GET  /leaderboard?cursor={}&limit={}  -> Player[]
-```
-
-**Draft**
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
@@ -335,12 +257,6 @@ GET  /leaderboard?cursor={}&limit={}  -> Player[]
 
 ## 10. Technology choices
 
-**Owner points**
-
-- Redis event stream and Redis pub/sub.
-
-**Draft**
-
 | Need | Choice | Alternative | Why |
 | --- | --- | --- | --- |
 | Player connection | two-way socket | repeated requests | input and acknowledgements flow both ways all race |
@@ -351,8 +267,6 @@ GET  /leaderboard?cursor={}&limit={}  -> Player[]
 | Records and lease | one relational database | separate stores and a coordination service | transactions and conditional updates cover seats, stages, results and ownership |
 
 ## 11. Scale on demand
-
-**Draft**
 
 Start with one race service instance, one spectator service instance, one database and one in-memory store.
 
@@ -389,7 +303,7 @@ Start with one race service instance, one spectator service instance, one databa
 - What exact player limit keeps a race small?
 - How large should the latency credit cap be?
 - Do win counts reset by season?
-- May guests race? This draft assumes yes, outside the global leaderboard.
+- May guests race? This design assumes yes, outside the global leaderboard.
 
 ## What to do on Monday
 
@@ -398,6 +312,8 @@ Start with one race service instance, one spectator service instance, one databa
 3. Add the event log and prove that replay reproduces the result.
 
 ## Sources
+
+Statements about stream, publish and subscribe, and replication behaviour were checked against the documentation of one common in-memory store.
 
 - [Redis Pub/Sub delivery semantics](https://redis.io/docs/latest/develop/pubsub/)
 - [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/)
