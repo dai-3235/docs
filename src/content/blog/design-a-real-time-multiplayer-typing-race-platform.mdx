@@ -136,7 +136,7 @@ A community sketch was the starting point. These are the places this design depa
 | RaceParticipant | raceId, userId, joinedAt, state, position, creditedTime, speed, accuracy, rank | database, one per player per race | the raceId and userId pair is unique, so a repeated join changes nothing |
 | User | userId, displayName | database | identity only |
 | UserStats | userId, winCount, bestSpeed, racesCounted | database | updated with results; indexed for the leaderboard |
-| Accepted input | raceId, userId, sequence, position, text, arrivalTime, ownerEpoch | event log, short retention | replay and cheat review |
+| Applied input | raceId, userId, sequence, position, typed text including mistakes, clientElapsed, arrivalTime, creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
 | Live state | positions, error counts, clock samples, last sequence per player | race service memory | changes too often to write row by row |
 
 Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. The sketch's three states cannot express a closed lobby, the wait for late input or a race that never counted.
@@ -238,7 +238,8 @@ Because a player must correct errors to finish, credited time already punishes m
 - The log refuses appends from an older epoch, checked in the same atomic step as the append. Result writes are conditional on the epoch too.
 - An owner that cannot renew its lease stops accepting input before the lease runs out.
 - A log that copies to its replica after replying can lose the newest entries on failover. Clients therefore keep their input until the race ends, and resend from whatever number the new owner reports.
-- Replay uses the recorded arrival times, so the rebuilt race ranks the same way.
+- The log keeps every applied batch, mistakes included, with the client time, arrival time and credit applied. Round-trip samples live only in memory, so without the recorded credit a new owner could rank the same race differently, and without the mistakes it would overstate accuracy.
+- The start time is shared between instances, so their clocks must be synchronized. A gap between the old and new owner's clocks would favor input from one side of the takeover. If the gap exceeds a set tolerance, do not rank the race.
 - Input typed during the outage arrives late and receives only the capped credit. If the outage was on the server side and long enough to change places, cancel the race instead of ranking it (proposal).
 
 ## 7. Read and query paths
