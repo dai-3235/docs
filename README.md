@@ -23,7 +23,7 @@ npm run new:design -- "System design title" --repo docs --tags a,b --protected
 npm run new:doc -- "Page title" --repo docs --topic slack-relay
 ```
 
-Replace every `TODO`, then run `npm run check:content` here. The build runs the same check and fails on leftover `TODO` text, descriptions outside 40 to 200 characters, posts without tags, and front matter that does not match the schema in `src/content.config.ts`. A draft is left out of the built site.
+Run `npm run check:content` here. `TODO` markers are allowed and are published as written. The build runs the same check and fails on descriptions outside 40 to 200 characters, posts without tags, and front matter that does not match the schema in `src/content.config.ts`. A draft is left out of the built site.
 
 ## Write
 

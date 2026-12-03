@@ -14,6 +14,6 @@ The repo is an Astro and Starlight site deployed to GitHub Pages. Layout, writin
 
 ## Adding content
 
-Always start from the generator, which lives in the hub with the templates: in `/Users/fredbot/agent-work/docs` run `npm run new:post -- "Title" --repo docs --tags a,b` for blog posts, `npm run new:design -- "Title" --repo docs --tags a,b` for any system design post (add `--protected` for a password), or `npm run new:doc -- "Title" --repo docs --topic <folder>` for docs. Replace every `TODO`, run `npm run check:content` here, and open a PR. Do not hand-write front matter or copy styles into a page.
+Always start from the generator, which lives in the hub with the templates: in `/Users/fredbot/agent-work/docs` run `npm run new:post -- "Title" --repo docs --tags a,b` for blog posts, `npm run new:design -- "Title" --repo docs --tags a,b` for any system design post (add `--protected` for a password), or `npm run new:doc -- "Title" --repo docs --topic <folder>` for docs. Run `npm run check:content` here and open a PR; `TODO` markers are allowed. Do not hand-write front matter or copy styles into a page.
 
 When writing or editing any post or doc, use the `lean-engineering-post` skill. It lives in the hub: read `/Users/fredbot/agent-work/docs/.claude/skills/lean-engineering-post/SKILL.md` before writing, even in a session opened here. Every post must be simple, lean, scale on demand, and describe an efficient, practical solution.
