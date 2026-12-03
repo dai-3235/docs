@@ -120,6 +120,9 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
     empty.innerHTML = `${past.length ? `<p>Recent</p><div class="search-suggest">${chips(past, 'data-suggest')}</div>` : ''}<p>Try a question, not just a keyword.</p><div class="search-suggest">${chips(suggestions, 'data-suggest')}</div>`;
   }
 
+  const lockIcon =
+    '<span class="lock-mark" role="img" aria-label="Password protected" title="Password protected"><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>';
+
   function matchChip(hit: Hit) {
     const label = hit.match === 'both' ? 'keyword + meaning' : hit.match === 'meaning' ? 'by meaning' : 'keyword';
     return `<span class="search-match ${hit.match}">${label}</span>`;
@@ -141,7 +144,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         const terms = similarTo ? [] : [...queryTerms, ...hit.terms];
         return `<li role="option" aria-selected="${i === 0}" data-url="${escapeHtml(hit.url)}" data-id="${hit.id}">
           <div class="search-row"><span class="search-kind">${hit.kind === 'blog' ? 'Blog' : 'Docs'}</span>
-          <span class="search-title">${highlight(hit.title, terms)}</span>
+          <span class="search-title">${hit.locked ? lockIcon : ''}${highlight(hit.title, terms)}</span>
           <span class="search-rel" title="Relevance ${Math.round(hit.score * 100)}%"><i style="width:${Math.max(8, Math.round(hit.score * 100))}%"></i></span></div>
           ${hit.section ? `<div class="search-section">${highlight(hit.section, terms)}</div>` : ''}
           <div class="search-snippet">${highlight(excerpt(hit.snippet, terms), terms)}</div>

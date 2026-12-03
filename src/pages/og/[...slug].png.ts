@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import satori from 'satori';
 import { Resvg } from '@resvg/resvg-js';
-import { publishedPosts } from '../../lib/blog';
+import { openPosts } from '../../lib/blog';
 
 const fonts = ([400, 700] as const).map((weight) => ({
   name: 'Inter',
@@ -12,7 +12,7 @@ const fonts = ([400, 700] as const).map((weight) => ({
 }));
 
 export async function getStaticPaths() {
-  const posts = await publishedPosts();
+  const posts = await openPosts();
   return [
     { params: { slug: 'default' }, props: { title: 'Engineering Notes', subtitle: 'System designs, runbooks and technical writing', kind: 'docs' } },
     ...posts.map((post) => ({

@@ -1,18 +1,15 @@
 ---
 import { render } from 'astro:content';
 import Base from '../../layouts/Base.astro';
+import LockMark from '../../components/LockMark.astro';
 import { builtPosts, readingMinutes, formatDate, tagSlug } from '../../lib/blog';
 
 export async function getStaticPaths() {
   const posts = await builtPosts();
-  const listed = posts.filter((post) => !post.data.protected);
-  return posts.map((post) => {
-    const i = listed.indexOf(post);
-    return {
-      params: { slug: post.id },
-      props: { post, newer: i > 0 ? listed[i - 1] : null, older: i >= 0 ? (listed[i + 1] ?? null) : null },
-    };
-  });
+  return posts.map((post, i) => ({
+    params: { slug: post.id },
+    props: { post, newer: posts[i - 1] ?? null, older: posts[i + 1] ?? null },
+  }));
 }
 
 const { post, newer, older } = Astro.props;
@@ -22,7 +19,7 @@ const locked = post.data.protected;
 ---
 
 <Base
-  title={`${locked ? 'Protected post' : post.data.title} · Engineering Notes`}
+  title={`${post.data.title} · Engineering Notes`}
   description={locked ? 'This post is protected by a password.' : post.data.description}
   image={locked ? undefined : `${base}/og/${post.id}.png`}
   type={locked ? 'website' : 'article'}
@@ -32,7 +29,11 @@ const locked = post.data.protected;
   <div class="post-layout">
     <article class="article">
       <a class="meta" href={`${base}/blog/`}>← All posts</a>
-      <div data-protected={locked ? '' : undefined}>
+      <div
+        data-protected={locked ? '' : undefined}
+        data-public-title={locked ? post.data.title : undefined}
+        data-public-tags={locked ? post.data.tags.join(' ') : undefined}
+      >
       <h1>{post.data.title}</h1>
       <p class="lede">{post.data.description}</p>
       <p class="meta">
@@ -49,8 +50,8 @@ const locked = post.data.protected;
       </div>
       {(newer || older) && (
         <nav class="prevnext" aria-label="More posts">
-          {older ? <a href={`${base}/blog/${older.id}/`}><small>Older</small>{older.data.title}</a> : <span />}
-          {newer ? <a class="next" href={`${base}/blog/${newer.id}/`}><small>Newer</small>{newer.data.title}</a> : <span />}
+          {older ? <a href={`${base}/blog/${older.id}/`}><small>Older</small><span><LockMark post={older} />{older.data.title}</span></a> : <span />}
+          {newer ? <a class="next" href={`${base}/blog/${newer.id}/`}><small>Newer</small><span><LockMark post={newer} />{newer.data.title}</span></a> : <span />}
         </nav>
       )}
     </article>

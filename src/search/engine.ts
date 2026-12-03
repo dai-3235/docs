@@ -13,6 +13,7 @@ export interface Hit {
   crumbs: string;
   kind: 'doc' | 'blog';
   snippet: string;
+  locked?: boolean;
   terms: string[];
   match: Match;
   score: number;

@@ -1,0 +1,15 @@
+---
+import { Icon } from 'astro-icon/components';
+
+interface Props {
+  post: { data: { protected: boolean } };
+}
+
+const { post } = Astro.props;
+---
+
+{post.data.protected && (
+  <span class="lock-mark" role="img" aria-label="Password protected" title="Password protected">
+    <Icon name="lucide:lock" />
+  </span>
+)}

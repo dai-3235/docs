@@ -29,6 +29,8 @@ jobs:
           path: .cache/models
           key: search-model-v1
       - run: npm run build
+        env:
+          PROTECT_PASSWORD: ${{ secrets.PROTECT_PASSWORD }}
       - uses: actions/upload-pages-artifact@v3
         with:
           path: dist

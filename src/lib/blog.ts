@@ -7,8 +7,16 @@ export async function builtPosts(): Promise<Post[]> {
   return posts.sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf());
 }
 
-export async function publishedPosts(): Promise<Post[]> {
+export async function openPosts(): Promise<Post[]> {
   return (await builtPosts()).filter((post) => !post.data.protected);
+}
+
+export function summary(post: Post): string {
+  return post.data.protected ? 'Protected post. A password is needed to read it.' : post.data.description;
+}
+
+export function readingTime(post: Post, unit = 'min read'): string {
+  return post.data.protected ? 'password needed' : `${readingMinutes(post)} ${unit}`;
 }
 
 export function readingMinutes(post: Post): number {

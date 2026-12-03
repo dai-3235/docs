@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as cheerio from 'cheerio';
 import MiniSearch from 'minisearch';
+import { lockedRecord } from './locked-record.mjs';
 import { SEARCH_FIELDS, STORE_FIELDS, MINISEARCH_OPTIONS } from '../../src/search/config.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
@@ -50,6 +51,8 @@ function recordsFor(file, html) {
   const rel = path.relative(DIST, path.dirname(file)).split(path.sep).join('/');
   if (!rel || rel === '404') return [];
   const url = `${BASE}/${rel}/`;
+  const locked = lockedRecord($, url);
+  if (locked) return [locked];
   const kind = rel.startsWith('blog/') ? 'blog' : 'doc';
   const body = $(kind === 'blog' ? '.prose' : '.sl-markdown-content').first();
   if (!body.length) return [];
@@ -95,6 +98,7 @@ function pageOf(url) {
 function buildPages(records, mini, vectors, scales) {
   const pages = new Map();
   records.forEach((r, i) => {
+    if (r.locked) return;
     const key = pageOf(r.url);
     const page = pages.get(key) ?? { url: key, title: r.title, kind: r.kind, words: 0, rows: [] };
     page.words += r.words;
