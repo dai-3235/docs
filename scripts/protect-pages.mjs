@@ -24,6 +24,7 @@ export async function protectHtml(html, password) {
   const target = $('[data-protected]')
   if (!target.length) return null
   const payload = await encryptText(target.html(), password)
+  const publicTitle = target.attr('data-public-title')
   target.empty().append(
     '<form class="unlock" data-unlock>' +
       '<p>This post is protected.</p>' +
@@ -32,6 +33,7 @@ export async function protectHtml(html, password) {
       '<p class="unlock-error" role="alert" hidden>That password did not work.</p>' +
       '</form>',
   )
+  if (publicTitle) target.find('[data-unlock]').prepend($('<h1></h1>').text(publicTitle))
   target.attr('data-payload', JSON.stringify(payload))
   return $.html()
 }

@@ -676,3 +676,15 @@ a {
 .unlock-error {
   color: #f87171;
 }
+
+.lock-mark {
+  display: inline-flex;
+  margin-right: 0.4em;
+  vertical-align: -0.08em;
+  color: var(--text-dim);
+}
+
+.lock-mark svg {
+  width: 0.9em;
+  height: 0.9em;
+}

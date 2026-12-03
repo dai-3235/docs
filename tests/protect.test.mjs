@@ -4,7 +4,9 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { decryptText, encryptText } from '../src/lib/protect.mjs'
+import * as cheerio from 'cheerio'
 import { countProtectedSources, protectDist, protectHtml } from '../scripts/protect-pages.mjs'
+import { lockedRecord } from '../scripts/search/locked-record.mjs'
 
 const page = '<html><body><article><a>back</a><div data-protected=""><h1>Quiet title</h1><div class="prose"><p>secret words</p></div></div></article></body></html>'
 
@@ -30,6 +32,27 @@ test('a protected page keeps no plain text and can be decrypted back', async () 
   assert.ok(locked.includes('data-unlock'))
   const attribute = locked.match(/data-payload="([^"]+)"/)[1].replaceAll('&quot;', '"')
   assert.ok((await decryptText(JSON.parse(attribute), '000000')).includes('secret words'))
+})
+
+const titledPage = '<html><body><div data-protected="" data-public-title="Shown &lt;title&gt;" data-public-tags="one two"><div class="prose"><p>secret words</p></div></div></body></html>'
+
+test('a locked page shows its public title and nothing else', async () => {
+  const $ = cheerio.load(await protectHtml(titledPage, '000000'))
+
+  assert.equal($('[data-unlock] h1').text(), 'Shown <title>')
+  assert.ok(!$.html().includes('secret words'))
+})
+
+test('search gets only the title and tags of a locked page', async () => {
+  const record = lockedRecord(cheerio.load(await protectHtml(titledPage, '000000')), '/docs/blog/quiet/')
+
+  assert.equal(record.title, 'Shown <title>')
+  assert.equal(record.text, 'Password protected post. one two')
+  assert.equal(record.locked, true)
+})
+
+test('an open page gives no locked search record', () => {
+  assert.equal(lockedRecord(cheerio.load('<div class="prose">open</div>'), '/docs/blog/open/'), null)
 })
 
 test('a page without the marker is left alone', async () => {

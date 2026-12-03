@@ -1,5 +1,5 @@
 export const SEARCH_FIELDS = ['title', 'section', 'crumbs', 'text'];
-export const STORE_FIELDS = ['url', 'title', 'section', 'crumbs', 'kind', 'snippet'];
+export const STORE_FIELDS = ['url', 'title', 'section', 'crumbs', 'kind', 'snippet', 'locked'];
 export const BOOST = { title: 4, section: 3, crumbs: 1.2, text: 1 };
 
 const STOP = new Set([

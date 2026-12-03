@@ -1,9 +1,10 @@
 ---
 import Base from '../../../layouts/Base.astro';
-import { publishedPosts, readingMinutes, formatDate, tagCounts, tagSlug } from '../../../lib/blog';
+import LockMark from '../../../components/LockMark.astro';
+import { builtPosts, summary, readingTime, formatDate, tagCounts, tagSlug } from '../../../lib/blog';
 
 export async function getStaticPaths() {
-  const posts = await publishedPosts();
+  const posts = await builtPosts();
   return tagCounts(posts).map(([tag]) => ({
     params: { tag: tagSlug(tag) },
     props: { tag, posts: posts.filter((p) => p.data.tags.includes(tag)) },
@@ -26,9 +27,9 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         <li>
           <a href={`${base}/blog/${p.id}/`}>
             <span class="tag">{p.data.kind}</span>
-            <h3>{p.data.title}</h3>
-            <p>{p.data.description}</p>
-            <span class="meta">{formatDate(p.data.pubDate)} · {readingMinutes(p)} min read</span>
+            <h3><LockMark post={p} />{p.data.title}</h3>
+            <p>{summary(p)}</p>
+            <span class="meta">{formatDate(p.data.pubDate)} · {readingTime(p)}</span>
           </a>
         </li>
       ))}

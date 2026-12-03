@@ -1,9 +1,9 @@
 import rss from '@astrojs/rss';
 import type { APIContext } from 'astro';
-import { publishedPosts } from '../lib/blog';
+import { openPosts } from '../lib/blog';
 
 export async function GET(context: APIContext) {
-  const posts = await publishedPosts();
+  const posts = await openPosts();
   const base = import.meta.env.BASE_URL.replace(/\/$/, '');
   return rss({
     title: 'Engineering Notes',
