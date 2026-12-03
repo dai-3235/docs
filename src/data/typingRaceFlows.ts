@@ -113,7 +113,6 @@ export const typingRacePlatformFlow: FlowDefinition = {
     {
       "from": "gateway",
       "to": "watch",
-      "label": "watch",
       "via": [
         "r",
         "l"
@@ -366,7 +365,7 @@ export const typingRaceInputFlow: FlowDefinition = {
       "id": "append",
       "title": "Append",
       "subtitle": "Make it durable",
-      "detail": "Accepted input is appended to the event log with the owner epoch.",
+      "detail": "Each applied batch, mistakes included, is appended to the event log with its times, the credit applied and the owner epoch.",
       "kind": "store",
       "icon": "layers"
     },
