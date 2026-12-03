@@ -45,7 +45,6 @@ export default defineConfig({
       favicon: '/favicon.svg',
       pagefind: false,
       plugins: [starlightLinksValidator({ errorOnRelativeLinks: false })],
-      social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/dai-3235/docs' }],
       customCss: ['./src/styles/theme.css'],
       components: {
         Search: './src/components/Search.astro',
@@ -75,7 +74,6 @@ export default defineConfig({
           frames: { frameBoxShadowCssValue: 'none' },
         },
       },
-      editLink: { baseUrl: 'https://github.com/dai-3235/docs/edit/main/' },
       lastUpdated: true,
       pagination: true,
       sidebar: [

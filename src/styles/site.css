@@ -65,8 +65,7 @@ a {
 }
 
 @media (max-width: 720px) {
-  .brand-name,
-  .topbar nav .gh {
+  .brand-name {
     display: none;
   }
   .topbar nav {
