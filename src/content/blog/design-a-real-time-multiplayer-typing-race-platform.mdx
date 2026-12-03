@@ -56,29 +56,39 @@ Let people race each other on the same text and trust the result.
 
 ### Functional requirements
 
-1. List open races, create one and join it while seats are free.
+1. List open public races, create one and join it while seats are free.
 2. Get the same prompt and the same start time as every other player.
 3. Type, see your own progress at once and others' progress live.
 4. Finish and get a rank with speed and accuracy.
 5. Watch a running race without joining it.
-6. View a leaderboard and a past race's result.
+6. View a leaderboard ordered by wins, and a past race's result.
 7. Reconnect to a running race without losing confirmed progress.
 
 ### Non-functional requirements
 
-| Quality | Target (refined proposal) | Why it matters |
+| Quality | Target | Why it matters |
 | --- | --- | --- |
 | Typing feel | your own character appears immediately, drawn by the client | waiting for a server round trip would feel broken |
-| Shared progress | input is confirmed and visible to others in about 200ms, for players on a reasonable network | a player whose round trip alone is 200ms cannot get a confirmation inside 200ms |
+| Shared progress | a player's input is visible to others in about 200ms, for players on a reasonable network | a race feels live when you see rivals move; a slow connection cannot be designed away |
 | Result correctness | one writer per race, results committed exactly once | a rank that changes after it is shown destroys trust |
 | Fairness | the same start time, and a bounded credit for upload delay | arrival order alone favors the closer player |
 | Spectating | stays up and may lag; never affects the race | watchers can far outnumber players |
 | Durability | confirmed input survives the loss of one service instance | a crash should pause a race, not erase it |
 | Privacy | only a display name is public | typing rhythm can identify a person |
 
+### Decisions
+
+| Question | Decision | Revisit when |
+| --- | --- | --- |
+| Race size | races stay small, so every live update carries every position | larger races are asked for |
+| What the 200ms target means | others see your progress within it, on a reasonable network | players report that confirmation itself feels slow |
+| Mistakes | they must be corrected before a player can finish | players ask for another mode |
+| Leaderboard | ranks by wins | players ask for a skill rating |
+| Visibility | races are public first | private races by link are wanted |
+
 ### Out of scope
 
-Voice or chat, tournaments and brackets, skill-based matchmaking, custom user prompts, team races and paid entry. Each adds its own abuse and fairness problems.
+Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaking, private races by link, custom user prompts, team races and paid entry. Each adds its own abuse and fairness problems.
 
 ## 3. The system in one picture
 
@@ -193,7 +203,7 @@ Every stage change is a conditional update from the expected previous stage, so 
 
 **Draft**
 
-Everything in this section is a proposal.
+Apart from the decisions in section 2, everything in this section is a proposal.
 
 ### A shared start
 
@@ -228,7 +238,7 @@ With the sketch's example, player A has a 30ms round trip and player B 200ms, an
 - Accuracy: correct characters typed divided by all characters typed, so corrected mistakes still count.
 - Rank: finishers first, ordered by credited time; then everyone else by confirmed position. Accuracy breaks ties.
 
-Because a player must correct errors to finish, credited time already punishes mistakes. A blended score is harder to explain to a player who finished first.
+A player must correct every error to finish, so credited time already punishes mistakes. A blended score is harder to explain to a player who finished first.
 
 ### One owner per race, and recovery
 
@@ -254,20 +264,20 @@ Because a player must correct errors to finish, credited time already punishes m
 
 ### Discovering races
 
-A paged list of races in `waiting`, read from the database through an index on status and creation time. It may be slightly stale, because the join request is what decides whether a seat exists.
+A paged list of public races in `waiting`, read from the database through an index on status and creation time. It may be slightly stale, because the join request is what decides whether a seat exists.
 
 ### Watching a race
 
 1. The watcher asks for the race and gets its stage, start time and player list.
 2. It opens a one-way stream. The spectator service subscribes to that race's channel once, however many watch.
-3. The owner publishes a full snapshot with a rising version on a steady tick, even when nothing changed. A new watcher is current after one tick, and a watcher ignores older versions.
+3. Races are small enough that each snapshot carries every position. The owner publishes a full snapshot with a rising version on a steady tick, even when nothing changed. A new watcher is current after one tick, and a watcher ignores older versions.
 4. A finished race is read from the database.
 
 Watchers do not receive the prompt before the start, or a player could open a watching tab to read early.
 
 ### Leaderboard
 
-There are two. The **race standing** is part of every live snapshot. The **global leaderboard** orders users by win count from the indexed statistics, paged with a cursor made of win count and userId. Ranks can move between two pages, which is acceptable here.
+There are two. The **race standing** is part of every live snapshot. The **global leaderboard** ranks users by wins, read from the indexed statistics, paged with a cursor made of win count and userId. Ranks can move between two pages, which is acceptable here.
 
 ## 8. Security, abuse and privacy
 
@@ -351,7 +361,7 @@ Start with one race service instance, one spectator service instance, one databa
 | A restart interrupting races is no longer acceptable | add a second race instance and turn on lease takeover | routing by owner, and failure drills |
 | One instance cannot confirm input within the target | spread races across more instances | uneven load when some races are larger |
 | One race's watchers overload a spectator instance | add instances, each subscribing once per race | more connections to balance |
-| Snapshot size grows with player count | send full snapshots less often with changes in between, or only the leading players and yourself | version gaps need handling |
+| Larger races are asked for and full snapshots miss the progress target | send full snapshots less often with changes in between, or only the leading players and yourself | version gaps need handling |
 | Leaderboard reads compete with race writes | serve it from a cached ranked set or a read replica | it lags, and must be rebuildable |
 | One store limits the logs or channels | partition by raceId | more nodes to operate |
 | Players far from the region see slow confirmations | run race owners in more regions and assign each race to one | mixed-region races still have one far player |
@@ -376,12 +386,9 @@ Start with one race service instance, one spectator service instance, one databa
 
 ## Open questions
 
-- Is the 200ms target for the confirmation, for others seeing progress, or both?
-- What is the largest number of players in one race?
+- What exact player limit keeps a race small?
 - How large should the latency credit cap be?
-- Must errors be corrected before finishing? This draft assumes yes.
-- Are races public, private by link, or both?
-- Does the leaderboard rank by wins, best speed or a rating, and does it reset by season?
+- Do win counts reset by season?
 - May guests race? This draft assumes yes, outside the global leaderboard.
 
 ## What to do on Monday
