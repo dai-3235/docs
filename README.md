@@ -49,7 +49,7 @@ Add `protected: true` to a blog post's front matter to put a password in front o
 - The password is `000000` unless `PROTECT_PASSWORD` is set when building.
 - **This only keeps casual visitors out.** The source file is readable in this public repo, the file name is part of the URL, images are not encrypted, and a six-digit password can be guessed. Do not use it for anything sensitive.
 - `npm run dev` shows protected posts without the password. Use `npm run build && npm run preview` to see the lock.
-- Text, headings, code and Mermaid diagrams work in a protected post. Interactive React components do not. Starlight docs pages cannot be protected yet.
+- Text, headings, code, Mermaid diagrams and interactive React components work in a protected post. The components' own code and the data they import are still shipped unencrypted. Starlight docs pages cannot be protected yet.
 
 ## Stack
 
