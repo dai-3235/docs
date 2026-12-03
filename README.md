@@ -14,15 +14,16 @@ Tasks for this repo are tracked in [`daizhixia3235/docs`](https://github.com/dai
 
 ## Add content the same way every time
 
+Templates and the generator live in the `daizhixia3235/docs` hub, together with the `lean-engineering-post` writing skill. Create pages from the hub:
+
 ```bash
-npm run new:post -- "Post title" --kind technical --tags agents,design
-npm run new:design -- "System design title" --tags a,b --protected
-npm run new:doc -- "Page title" --topic slack-relay
+cd /Users/fredbot/agent-work/docs
+npm run new:post -- "Post title" --repo docs --kind technical --tags agents,design
+npm run new:design -- "System design title" --repo docs --tags a,b --protected
+npm run new:doc -- "Page title" --repo docs --topic slack-relay
 ```
 
-`new:design` creates a draft system design skeleton from `templates/system-design.md`. Fill in the **Owner points**, then have the sections expanded in rounds as described in the `lean-engineering-post` skill in the `daizhixia3235/docs` hub. Leave out `--protected` for an open post. A draft is left out of the built site.
-
-Both commands copy a template from `templates/` into the right folder with the correct front matter and the same structure as the first engineering post: lead paragraph, diagram, approach, note, costs and related links. Replace every `TODO`, then run `npm run check:content`. The build runs the same check and fails on leftover `TODO` text, descriptions outside 40 to 200 characters, posts without tags, and front matter that does not match the schema. Because the layout, contents sidebar, share row, related block, social card and structured data come from the shared layouts, a new post or doc looks like the first one without any extra work.
+Replace every `TODO`, then run `npm run check:content` here. The build runs the same check and fails on leftover `TODO` text, descriptions outside 40 to 200 characters, posts without tags, and front matter that does not match the schema in `src/content.config.ts`. A draft is left out of the built site.
 
 ## Write
 
