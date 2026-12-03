@@ -6,7 +6,7 @@ interface PageInfo {
 }
 
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const article = document.querySelector<HTMLElement>('.sl-markdown-content, .prose');
+let article: HTMLElement | null = null;
 const path = window.location.pathname.endsWith('/') ? window.location.pathname : `${window.location.pathname}/`;
 
 function progress() {
@@ -159,20 +159,26 @@ async function pagesInfo() {
   }
 }
 
-if (article) progress();
-toc();
-anchors();
-copyButtons();
+function enhance() {
+  article = document.querySelector<HTMLElement>('.sl-markdown-content, .prose');
+  if (article) progress();
+  toc();
+  anchors();
+  copyButtons();
 
-if (article) {
-  const holder = document.createElement('div');
-  holder.className = 'after-article';
-  holder.append(shareRow());
-  article.after(holder);
-  pagesInfo().then((info) => {
-    if (!info) return;
-    readingTime(info);
-    const block = relatedBlock(info);
-    if (block) holder.append(block);
-  });
+  if (article) {
+    const holder = document.createElement('div');
+    holder.className = 'after-article';
+    holder.append(shareRow());
+    article.after(holder);
+    pagesInfo().then((info) => {
+      if (!info) return;
+      readingTime(info);
+      const block = relatedBlock(info);
+      if (block) holder.append(block);
+    });
+  }
 }
+
+enhance();
+document.addEventListener('content:unlocked', enhance, { once: true });

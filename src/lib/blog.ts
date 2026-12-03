@@ -2,9 +2,13 @@ import { getCollection, type CollectionEntry } from 'astro:content';
 
 export type Post = CollectionEntry<'blog'>;
 
-export async function publishedPosts(): Promise<Post[]> {
+export async function builtPosts(): Promise<Post[]> {
   const posts = await getCollection('blog', ({ data }) => !data.draft);
   return posts.sort((a, b) => b.data.pubDate.valueOf() - a.data.pubDate.valueOf());
+}
+
+export async function publishedPosts(): Promise<Post[]> {
+  return (await builtPosts()).filter((post) => !post.data.protected);
 }
 
 export function readingMinutes(post: Post): number {

@@ -12,6 +12,7 @@ const blog = defineCollection({
     kind: z.enum(['technical', 'personal']).default('technical'),
     tags: z.array(z.string()).min(1),
     draft: z.boolean().default(false),
+    protected: z.boolean().default(false),
   }),
 });
 

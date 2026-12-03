@@ -1,31 +1,38 @@
 ---
 import { render } from 'astro:content';
 import Base from '../../layouts/Base.astro';
-import { publishedPosts, readingMinutes, formatDate, tagSlug } from '../../lib/blog';
+import { builtPosts, readingMinutes, formatDate, tagSlug } from '../../lib/blog';
 
 export async function getStaticPaths() {
-  const posts = await publishedPosts();
-  return posts.map((post, i) => ({
-    params: { slug: post.id },
-    props: { post, newer: posts[i - 1] ?? null, older: posts[i + 1] ?? null },
-  }));
+  const posts = await builtPosts();
+  const listed = posts.filter((post) => !post.data.protected);
+  return posts.map((post) => {
+    const i = listed.indexOf(post);
+    return {
+      params: { slug: post.id },
+      props: { post, newer: i > 0 ? listed[i - 1] : null, older: i >= 0 ? (listed[i + 1] ?? null) : null },
+    };
+  });
 }
 
 const { post, newer, older } = Astro.props;
 const { Content } = await render(post);
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const locked = post.data.protected;
 ---
 
 <Base
-  title={`${post.data.title} · Engineering Notes`}
-  description={post.data.description}
-  image={`${base}/og/${post.id}.png`}
-  type="article"
-  published={post.data.pubDate}
+  title={`${locked ? 'Protected post' : post.data.title} · Engineering Notes`}
+  description={locked ? 'This post is protected by a password.' : post.data.description}
+  image={locked ? undefined : `${base}/og/${post.id}.png`}
+  type={locked ? 'website' : 'article'}
+  published={locked ? undefined : post.data.pubDate}
+  noindex={locked}
 >
   <div class="post-layout">
     <article class="article">
       <a class="meta" href={`${base}/blog/`}>← All posts</a>
+      <div data-protected={locked ? '' : undefined}>
       <h1>{post.data.title}</h1>
       <p class="lede">{post.data.description}</p>
       <p class="meta">
@@ -39,6 +46,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <div class="prose">
         <Content />
       </div>
+      </div>
       {(newer || older) && (
         <nav class="prevnext" aria-label="More posts">
           {older ? <a href={`${base}/blog/${older.id}/`}><small>Older</small>{older.data.title}</a> : <span />}
@@ -51,3 +59,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
     </aside>
   </div>
 </Base>
+
+<script>
+  import '../../scripts/unlock';
+</script>
