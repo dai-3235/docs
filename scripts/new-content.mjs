@@ -5,16 +5,18 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const type = args[0];
+const SWITCHES = ['protected'];
 const flags = {};
 const words = [];
 for (let i = 1; i < args.length; i++) {
-  if (args[i].startsWith('--')) flags[args[i].slice(2)] = args[++i];
-  else words.push(args[i]);
+  if (!args[i].startsWith('--')) words.push(args[i]);
+  else if (SWITCHES.includes(args[i].slice(2))) flags[args[i].slice(2)] = true;
+  else flags[args[i].slice(2)] = args[++i];
 }
 const title = words.join(' ').trim();
 
-if (!['post', 'doc'].includes(type) || !title) {
-  console.error('Usage:\n  npm run new:post -- "Title" [--kind technical|personal] [--tags a,b]\n  npm run new:doc -- "Title" --topic slack-relay [--order 5] [--label Short]');
+if (!['post', 'design', 'doc'].includes(type) || !title) {
+  console.error('Usage:\n  npm run new:post -- "Title" [--kind technical|personal] [--tags a,b]\n  npm run new:design -- "Title" [--tags a,b] [--protected]\n  npm run new:doc -- "Title" --topic slack-relay [--order 5] [--label Short]');
   process.exit(1);
 }
 
@@ -23,23 +25,24 @@ const slug = title
   .replace(/[^a-z0-9]+/g, '-')
   .replace(/^-|-$/g, '');
 const fill = (template, values) => template.replace(/{{(\w+)}}/g, (_, key) => values[key] ?? '');
-const template = readFileSync(path.join(ROOT, 'templates', `${type}.md`), 'utf8');
+const templateName = type === 'design' ? 'system-design' : type;
+const template = readFileSync(path.join(ROOT, 'templates', `${templateName}.md`), 'utf8');
 
 let target;
 let values;
-if (type === 'post') {
+if (type !== 'doc') {
   const kind = flags.kind ?? 'technical';
   if (!['technical', 'personal'].includes(kind)) {
     console.error('--kind must be technical or personal');
     process.exit(1);
   }
-  const tags = (flags.tags ?? 'notes')
+  const tags = (flags.tags ?? (type === 'design' ? 'system-design' : 'notes'))
     .split(',')
     .map((t) => t.trim())
     .filter(Boolean)
     .join(', ');
   target = path.join(ROOT, 'src/content/blog', `${slug}.md`);
-  values = { title, kind, tags, date: new Date().toISOString().slice(0, 10) };
+  values = { title, kind, tags, protected: String(flags.protected === true), date: new Date().toISOString().slice(0, 10) };
 } else {
   const topic = flags.topic;
   if (!topic) {
