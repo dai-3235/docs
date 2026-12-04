@@ -17,6 +17,7 @@ export interface FlowEdgeData {
   label?: string;
   dashed?: boolean;
   via?: [string, string];
+  tallVia?: [string, string];
 }
 
 export interface FlowDefinition {
