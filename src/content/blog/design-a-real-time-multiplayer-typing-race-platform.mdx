@@ -126,6 +126,37 @@ The participant record keeps the raw counts and times behind each result, so a r
 
 Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. Three states such as created, in progress and finished cannot express a closed lobby, the wait for late input or a race that never counted.
 
+### Prompts
+
+A prompt is the text that everyone in a race types. It makes times comparable, gives the server something to check input against, drives each progress bar and is the basis for speed and accuracy.
+
+| Kind | Example | In this version |
+| --- | --- | --- |
+| Short sentence | `The quick brown fox jumps over the lazy dog.` | yes |
+| Everyday paragraph | `The morning train was late, so we walked along the river and talked about lunch.` | yes |
+| Numbers and symbols | `Order #4821 ships on 03/15 for $27.50 (tax included).` | possible later |
+| Code | `for (let i = 0; i < 10; i++) { total += i; }` | possible later |
+| Chinese | `今天天气很好，我们一起去公园散步。` | possible later |
+
+Chinese is typed through an input method, and a words-per-minute figure fits it poorly, so it would be scored in characters per minute.
+
+#### One race, worked through
+
+The race uses the first example, which is 44 characters long.
+
+1. At the countdown every player receives the text. Watchers see it only after the start.
+2. A player types `The quikc`. The server accepts `The qui`, and the position stops at the first wrong letter.
+3. The player deletes `kc`, types `ck` and carries on.
+4. The player finishes with a credited time of 12 seconds. Speed is 44 characters divided by 5, or 8.8 words in 0.2 minutes: 44 words per minute. Accuracy is 44 correct characters of 46 typed, about 96%.
+
+#### Where prompts come from
+
+- Start with a small library, reviewed by a person, of text the platform is allowed to use.
+- When a race is created, pick one at random in the right language and of a similar length to the others.
+- Avoid one that a player in the race has seen recently, where the library is large enough.
+- Never edit a prompt that a race has used. A correction becomes a new prompt, so old results still make sense.
+- Do not accept text written by users in this version, which would need moderation.
+
 ## 5. The core flow, from start to finish
 
 ### The life of a race
