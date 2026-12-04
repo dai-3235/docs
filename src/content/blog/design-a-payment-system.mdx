@@ -55,27 +55,20 @@ The processor gives the merchant's page a card token, so card numbers never reac
 
 The one idea to say out loud: **write down what we intend to do before we do it, and give every step a name that makes a repeat harmless.**
 
-| Piece | Why it is here |
-| --- | --- |
-| PostgreSQL, sharded by merchant | payment state, ledger and outgoing events change in one transaction |
-| Outbox table and relay | no gap between saving a change and publishing it |
-| Kafka | spreads capture work across workers and keeps events for replay |
-| Resolver | finishes payments whose answer was lost |
-| Reconciliation | finds what every other safeguard missed |
-| Redis | rate limits only, never money state |
+PostgreSQL, sharded by merchant, holds all money state. A change, its ledger entries and its outgoing event commit together. Kafka spreads capture work and carries events. Redis does rate limits only, so losing it cannot lose or double a payment.
 
 ### Records
 
-| Record | Key fields | Rule it enforces |
-| --- | --- | --- |
-| payment | id, merchant, amount, currency, status, hold expiry, version | state moves only forward, by conditional update |
-| idempotency key | merchant, key, request hash, payment id | one key per merchant means one payment |
-| ledger transaction and entries | transaction id, payment id, account, debit or credit, amount, currency | entries balance to zero and are never edited |
-| refund | id, payment id, amount, status, idempotency key | total refunds stay within the captured amount |
-| batch run and chunk | date, shard, chunk id, status, count, amount | one run per day and shard, one active chunk per payment |
-| outbox event | event id, payment id, type, published flag | committed changes are always published |
+| Record | Rule it enforces |
+| --- | --- |
+| payment: amount, currency, status, hold expiry | status moves only by conditional update |
+| idempotency key: merchant, key, request hash | one key, one payment |
+| ledger entries: account, debit or credit, amount | balance to zero, never edited |
+| refund: payment, amount, status, key | total stays within the captured amount |
+| batch run and chunk: date, shard, status, totals | one run per shard and day, one active chunk per payment |
+| outbox event: type, published flag | committed changes get published |
 
-Amounts are integers in the smallest unit of the currency. Each ledger transaction uses one currency.
+Amounts are integers in the smallest currency unit.
 
 ### The ledger, for a 100.00 payment
 
@@ -90,7 +83,7 @@ A fee of 3.00 is only an example.
 | Refunded in full, fee kept | merchant payable 100.00 | processor receivable 100.00 |
 | Settlement received | cash 100.00 | processor receivable 100.00 |
 
-Held money lives in pending accounts, so it is visible and auditable but never counted as earned. A mistake is fixed with a new transaction.
+Held money sits in pending accounts: visible, but never counted as earned.
 
 ## 3. Workflows
 
@@ -106,7 +99,7 @@ A crash after step 2 or 3 leaves a pending payment. The resolver finds it once t
 
 Every move is a conditional update: change the status only if it is still the expected one. When a void and the batch race for one payment, exactly one wins and the other gets a conflict.
 
-A void also calls the processor. It holds the payment in a voiding step until confirmed, and an unclear answer is resolved the same way as an authorization.
+A void also calls the processor. The payment stays `voiding` until confirmed, and an unclear answer is looked up the same way as an authorization.
 
 ### The processor does not answer
 
@@ -140,15 +133,9 @@ Holds do not last forever. Stripe documents windows of about 5 to 7 days for mos
 
 ### Refunds and reconciliation
 
-A refund has its own idempotency key and goes through the same pending, call, record pattern. The service locks the payment while it checks that all refunds together stay within the captured amount.
+A refund has its own idempotency key and follows the same pending, call, record pattern. The payment row is locked while the refund total is checked.
 
-Reconciliation reads the processor's settlement report and compares by reference.
-
-| Difference | Action |
-| --- | --- |
-| In the report, not in our ledger | find the payment, apply the missed result |
-| In our ledger, not in the report | wait one cycle, then investigate |
-| Amounts differ | stop and have a person look |
+Reconciliation compares the settlement report with the ledger by reference. A result we missed is applied, an entry missing from the report waits one cycle, and a wrong amount goes to a person.
 
 ## 4. API
 
@@ -186,19 +173,11 @@ Idempotency-Key: 6f1c9a52-8d0e-4c2b-a7b3-1e5d2f9c4a10
 
 Stripe's own API differs: it replays the first saved response, including a 500, and may prune keys after at least 24 hours. Returning the current state is a choice made here so a retry can see an unknown payment get resolved.
 
-### Errors and events
+### Errors and webhooks
 
-| Code | Meaning |
-| --- | --- |
-| 400, 401 | bad request or bad credentials |
-| 409 | the state does not allow it, such as voiding during capture |
-| 422 | key reused with a different body, or refund above the remaining amount |
-| 429 | merchant rate limit |
-| 503 | refused before anything was sent |
+Errors: 409 when the state forbids the action, 422 for a reused key with a different body or an oversized refund, 429 for rate limits and 503 when refused before anything was sent. A decline is a successful request with status `declined`.
 
-A decline is a successful request with status `declined`, not an error.
-
-Webhooks cover `payment.authorized`, `payment.declined`, `payment.failed`, `payment.captured`, `payment.capture_failed` and `refund.updated`. They are signed, delivered at least once and may arrive out of order, so merchants dedupe by event id and read the payment for the truth.
+Webhooks report each state change. They are signed, delivered at least once and may arrive out of order, so merchants dedupe by event id and read the payment.
 
 ## 5. Scale and SLA
 
@@ -230,7 +209,7 @@ All inputs are assumptions. The 10,000 per second is the peak. Sustaining it all
 | Chunks of 10,000 | 86,400 a day, 6 per second |
 | Storage at 2KB per payment | about 1.7TB a day, before replicas |
 
-**Say this in the interview:** the batch is the larger throughput problem. Commits are cheap when results are applied a few hundred at a time, but the row writes are not. At about eight rows per payment, claim included, it is roughly 480,000 rows per second, or 7,500 per shard, while live traffic continues. Load test that first.
+**Say this in the interview:** the batch is the larger throughput problem. Applying results in groups keeps commits cheap, but not row writes. At about eight rows per payment, claim included, it is roughly 480,000 rows per second, or 7,500 per shard, while live traffic continues. Load test that first.
 
 Sending 60,000 single captures a second would likely exceed what a processor allows. The design assumes it accepts captures in bulk. Agree the size and rate with it.
 
@@ -245,18 +224,9 @@ Sending 60,000 single captures a second would likely exceed what a processor all
 | Capture workers | add workers, up to the processor's limit | the run will miss its window |
 | Ledger history | partition by date, archive old partitions | indexes outgrow memory |
 
-Merchant balances are summed in the background from new entries. Updating one balance row on every payment would make large merchants queue on a single lock.
+Merchant balances are summed in the background, so large merchants never queue on one balance row.
 
-### When the processor struggles
-
-| Condition | Response |
-| --- | --- |
-| Slow | cap calls in flight; refuse the excess with 503 before sending |
-| Failing | open a circuit breaker, then probe with a little traffic |
-| Down during the batch | keep chunks queued and resume; watch hold expiry |
-| Many unknowns | the resolver backs off so it does not add load |
-
-Alert on the age of the oldest unknown payment, the oldest unpublished event, batch progress against the window, and any reconciliation difference.
+When the processor is slow, cap calls in flight and refuse the excess with 503 before sending. When it is failing, open a circuit breaker. Alert on the oldest unknown payment, batch progress and any reconciliation difference.
 
 ## 6. Trade-offs and wrap up
 
@@ -269,7 +239,7 @@ Alert on the age of the oldest unknown payment, the oldest unpublished event, ba
 | Daily capture | simple and cheap to rerun | money moves up to a day later |
 | Holds as ledger entries | full audit trail | more rows |
 
-**Wrap up:** a payment is a state machine whose every step can be repeated safely. The ledger explains the money, the resolver closes unclear answers, and reconciliation checks it all against the processor.
+**Wrap up:** every step can be repeated safely, the ledger explains the money, and reconciliation checks it against the processor.
 
 ### Open questions
 

@@ -486,6 +486,14 @@ export const paymentStateFlow: FlowDefinition = {
       "icon": "approve"
     },
     {
+      "id": "voiding",
+      "title": "voiding",
+      "subtitle": "Awaiting confirmation",
+      "detail": "A void was sent to the processor and is not confirmed yet.",
+      "kind": "gate",
+      "icon": "gauge"
+    },
+    {
       "id": "voided",
       "title": "voided",
       "subtitle": "Hold released",
@@ -561,6 +569,18 @@ export const paymentStateFlow: FlowDefinition = {
     },
     {
       "from": "unknown",
+      "to": "declined",
+      "via": [
+        "sl",
+        "l"
+      ],
+      "tallVia": [
+        "r",
+        "tb"
+      ]
+    },
+    {
+      "from": "unknown",
       "to": "failed",
       "via": [
         "b",
@@ -597,7 +617,7 @@ export const paymentStateFlow: FlowDefinition = {
     },
     {
       "from": "authorized",
-      "to": "voided",
+      "to": "voiding",
       "via": [
         "r",
         "l"
@@ -605,6 +625,18 @@ export const paymentStateFlow: FlowDefinition = {
       "tallVia": [
         "r",
         "l"
+      ]
+    },
+    {
+      "from": "voiding",
+      "to": "voided",
+      "via": [
+        "r",
+        "l"
+      ],
+      "tallVia": [
+        "b",
+        "t"
       ]
     },
     {
@@ -659,8 +691,8 @@ export const paymentStateFlow: FlowDefinition = {
       "from": "captured",
       "to": "refunded",
       "via": [
-        "r",
-        "l"
+        "b",
+        "t"
       ],
       "tallVia": [
         "b",
@@ -689,8 +721,12 @@ export const paymentStateFlow: FlowDefinition = {
       "x": 240,
       "y": 120
     },
-    "voided": {
+    "voiding": {
       "x": 480,
+      "y": 0
+    },
+    "voided": {
+      "x": 750,
       "y": 0
     },
     "capturing": {
@@ -702,16 +738,16 @@ export const paymentStateFlow: FlowDefinition = {
       "y": 240
     },
     "captured": {
-      "x": 720,
+      "x": 750,
       "y": 120
-    },
-    "capturefailed": {
-      "x": 720,
-      "y": 240
     },
     "refunded": {
-      "x": 960,
-      "y": 120
+      "x": 750,
+      "y": 240
+    },
+    "capturefailed": {
+      "x": 750,
+      "y": 360
     }
   },
   "tall": {
@@ -735,7 +771,7 @@ export const paymentStateFlow: FlowDefinition = {
       "x": 0,
       "y": 200
     },
-    "voided": {
+    "voiding": {
       "x": 270,
       "y": 200
     },
@@ -743,7 +779,7 @@ export const paymentStateFlow: FlowDefinition = {
       "x": 0,
       "y": 300
     },
-    "expired": {
+    "voided": {
       "x": 270,
       "y": 300
     },
@@ -751,12 +787,16 @@ export const paymentStateFlow: FlowDefinition = {
       "x": 0,
       "y": 400
     },
-    "capturefailed": {
+    "expired": {
       "x": 270,
       "y": 400
     },
     "refunded": {
       "x": 0,
+      "y": 500
+    },
+    "capturefailed": {
+      "x": 270,
       "y": 500
     }
   }
