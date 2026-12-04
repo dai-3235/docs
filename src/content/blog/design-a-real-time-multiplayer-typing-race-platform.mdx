@@ -72,6 +72,15 @@ Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaki
 
 ## 3. The system in one picture
 
+### How a race is judged
+
+- **Authority:** one race service instance owns each live race. Only it can accept input and write results.
+- **Start:** the owner fixes a start time in server time, and each client counts down to it on its own estimate of that time.
+- **Order:** the owner handles a race's input one batch at a time and numbers what it applies. Rank comes from credited time, not from that order.
+- **Storage:** input is appended to the event log before it is acknowledged. Results and the scoring record go to the database in one transaction.
+
+### The parts
+
 <Workflow client:visible flow={typingRacePlatformFlow} title="The platform" height={430} />
 
 - **Client** removes the typing delay by drawing input locally. It is never trusted for results.
@@ -107,11 +116,13 @@ A first sketch of this system often looks reasonable and fails in the details. T
 | --- | --- | --- | --- |
 | Prompt | promptId, text, language, length | database, cached | reused across races, never edited once used |
 | Race | raceId, promptId, status, startsAt, timeLimit (5 minutes), maxPlayers, playerCount, ownerId, ownerEpoch, leaseUntil | database | the authority on a race's stage and owner |
-| RaceParticipant | raceId, userId, joinedAt, state, position, creditedTime, speed, accuracy, rank | database, one per player per race | the raceId and userId pair is unique, so a repeated join changes nothing |
+| RaceParticipant | raceId, userId, joinedAt, state, position, correctChars, typedChars, clientElapsed, arrivalTime, creditApplied, creditedTime, speed, accuracy, rank, flags | database, one per player per race | the raceId and userId pair is unique, so a repeated join changes nothing |
 | User | userId, displayName | database | identity only |
 | UserStats | userId, winCount, bestSpeed, racesCounted | database | updated with results; indexed for the leaderboard |
-| Applied input | raceId, userId, sequence, position, typed text including mistakes, clientElapsed, arrivalTime, creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
+| Applied input | raceId, raceSequence, userId, sequence, position, typed text including mistakes, clientElapsed, arrivalTime, creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
 | Live state | positions, error counts, clock samples, last sequence per player | race service memory | changes too often to write row by row |
+
+The participant record keeps the raw counts and times behind each result, so a rank can be explained and recomputed after the log has expired.
 
 Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. Three states such as created, in progress and finished cannot express a closed lobby, the wait for late input or a race that never counted.
 
@@ -150,6 +161,8 @@ Every stage change is a conditional update from the expected previous stage, so 
 | Event log unavailable | the owner stops acknowledging, clients show that they are reconnecting, and a race that cannot recover is cancelled |
 | Database unavailable at the finish | results stay provisional; the owner retries and the log is kept until the commit succeeds |
 | Live channel drops a snapshot | the next snapshot replaces it |
+| Snapshots stop for a watched race, including a lost final one | the spectator service reads the race from the database, then sends the result, the cancellation or a paused notice |
+| A player reaches an instance that does not own the race | it refuses, and the gateway looks up the owner again |
 | Slow spectator connection | older unsent snapshots are discarded and only the newest is sent |
 
 ## 6. The algorithms, step by step
@@ -189,16 +202,22 @@ For example, player A has a 30ms round trip and player B 200ms, and both finish 
 
 A player must correct every error to finish, so credited time already punishes mistakes. A blended score is harder to explain to a player who finished first.
 
+### One order per race
+
+The owner takes all players' batches for a race from one queue, one at a time. Each applied batch gets the next race sequence number as it is appended. A player's own sequence number makes retries safe; the race sequence number fixes the order that replay follows.
+
 ### One owner per race, and recovery
 
 <Workflow client:visible flow={typingRaceRecoveryFlow} title="Losing the owner of a live race" height={330} />
 
-- The owner renews a lease on the race row. A new owner may claim it only after the lease expires, and the claim raises the epoch.
-- The log refuses appends from an older epoch, checked in the same atomic step as the append. Result writes are conditional on the epoch too.
+- The instance that creates a race becomes its first owner, recorded on the race row with an epoch and a lease.
+- The owner renews the lease. Other instances look for unfinished races with an expired lease. A new owner may claim one only after expiry, and the claim raises the epoch.
+- Before reading the log, the new owner records its epoch there. From that moment the log refuses appends from an older epoch, checked in the same atomic step as the append, so nothing can arrive behind the replay. Result writes are conditional on the epoch too.
 - An owner that cannot renew its lease stops accepting input before the lease runs out.
 - A log that copies to its replica after replying can lose the newest entries on failover. Clients therefore keep their input until the race ends, and resend from whatever number the new owner reports.
 - The log keeps every applied batch, mistakes included, with the client time, arrival time and credit applied. Round-trip samples live only in memory, so without the recorded credit a new owner could rank the same race differently, and without the mistakes it would overstate accuracy.
 - The start time is shared between instances, so their clocks must be synchronized. A gap between the old and new owner's clocks would favor input from one side of the takeover. If the gap exceeds a set tolerance, do not rank the race.
+- The new owner has no round-trip samples, so it measures each reconnecting player again before accepting their input. Replayed input keeps the credit already recorded.
 - Input typed during the outage arrives late and receives only the capped credit. If the outage was on the server side and long enough to change places, cancel the race instead of ranking it.
 
 ## 7. Read and query paths
@@ -211,8 +230,9 @@ A paged list of public races in `waiting`, read from the database through an ind
 
 1. The watcher asks for the race and gets its stage, start time and player list.
 2. It opens a one-way stream. The spectator service subscribes to that race's channel once, however many watch.
-3. Races are small enough that each snapshot carries every position. The owner publishes a full snapshot with a rising version on a steady tick, even when nothing changed. A new watcher is current after one tick, and a watcher ignores older versions.
-4. A finished race is read from the database.
+3. Races are small enough that each snapshot carries every position. The owner publishes a full snapshot on a steady tick, even when nothing changed, marked with its epoch and a rising version. A new watcher is current after one tick. Watchers and players order snapshots by epoch first and version second, so a new owner is never mistaken for old news.
+4. If snapshots stop for several ticks, the spectator service checks the race in the database. This also covers a final snapshot that never arrived.
+5. A finished race is read from the database.
 
 Watchers do not receive the prompt before the start, or a player could open a watching tab to read early.
 
@@ -249,7 +269,7 @@ Guests may race and watch. Only signed-in players appear on the global leaderboa
 | `race.countdown` | server to client | startsAt, prompt, time limit | countdown begins | yes |
 | `input.batch` | client to server | sequence, position, text, clientElapsed | applied once | yes |
 | `input.ack` | server to client | lastSequence, position, rejection reason | client confirms or rolls back | yes |
-| `race.snapshot` | server to client | version, stage, positions | replaces the previous one | yes |
+| `race.snapshot` | server to client | epoch, version, stage, positions | replaces any older one | yes |
 | `race.result` | server to client | ranks, speed, accuracy, provisional flag | final when the flag is off | yes |
 | `GET /races/:raceId` | client to server | none | race, and results once finished | yes |
 | `GET /races/:raceId/live` | server to client | none | stream of snapshots | yes |
@@ -285,7 +305,9 @@ Start with one race service instance, one spectator service instance, one databa
 - Simulate players with different and changing delays, and confirm that equal typing gets near-equal credited time.
 - Send duplicated, reordered and missing batches, and confirm one outcome.
 - Replay a recorded race log and compare the result with the original.
-- Stop the owner in countdown, running and finalizing; resume the old one and confirm its writes are refused.
+- Stop the owner in countdown, running and finalizing; resume the old one during replay and after it, and confirm its writes are refused.
+- Take over a watched race and confirm that watchers accept the new owner's snapshots.
+- Drop the final snapshot and confirm that watchers still receive the result.
 - Race many joins for the last seat.
 - Add a large crowd of watchers and confirm that confirmation time for players does not move.
 - Measure time from input to acknowledgement and to other screens, split by round trip.
@@ -294,7 +316,9 @@ Start with one race service instance, one spectator service instance, one databa
 
 - Fairness is bounded, not perfect: players beyond the cap are still behind, and upload delay is only estimated from half the round trip.
 - Server checks stop crude cheating, not a convincing bot.
+- The shared start relies on an estimate of server time. Where upload and download delays differ, a countdown can run slightly early or late.
 - Recovery pauses a race; some outages end in a cancelled race.
+- Acknowledged input can still be lost if the log store fails over and that player never reconnects to resend it.
 - One owner per race limits how large a single race can grow.
 - Nothing here has been built or measured.
 
