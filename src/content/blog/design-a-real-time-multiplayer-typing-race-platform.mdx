@@ -1,6 +1,6 @@
 ---
 title: "Design a real-time multiplayer typing race platform"
-description: "A system design for a real-time typing race: a fair shared start, server-checked input, ranked results, live spectators and recovery from failure."
+description: "A system design for a typing race of 2 to 8 players: matchmaking by language, a one second freeze on mistakes, fair finishes, spectators and recovery."
 pubDate: 2026-12-03
 kind: technical
 tags: [system-design, realtime]
@@ -12,46 +12,48 @@ import Workflow from '../../components/workflow/Workflow';
 import {
   typingRacePlatformFlow,
   typingRaceLifecycleFlow,
+  typingRacePlayerFlow,
   typingRaceInputFlow,
   typingRaceRecoveryFlow,
 } from '../../data/typingRaceFlows';
 
-Design a real-time multiplayer typing race platform where players can join races, type a shared text prompt simultaneously, and be ranked by speed and accuracy, while spectators can watch live races with real-time progress updates and a leaderboard.
+Design a real-time multiplayer typing race platform. A player picks a language and is matched into a race of 2 to 8. Everyone types the same generated passage and the first to finish wins. A wrong character freezes that player for 1 second. Racers see each other's progress and errors live, and spectators can watch.
 
-This post is a design, not a report on a running system. The hard parts are a fair start across different networks, a result that cannot be faked or lost, and watching that never slows racing. The decisions in section 2 are settled. Other specific choices are proposals, and the questions still open are listed near the end.
+This post is a design, not a report on a running system. The hard parts are a freeze that feels the same on every network, a winner decided fairly, and a race that survives the loss of the server holding it. The decisions in section 2 are settled. Other specific choices are proposals, and the questions still open are listed near the end.
 
 ## 1. Purpose and users
 
-Let people race each other on the same text and trust the result.
+Let people race each other on the same passage and trust the result.
 
 | User | Needs | Priority |
 | --- | --- | --- |
-| Player | instant typing feel, a fair start and a fair rank | first |
+| Player | a quick match, instant typing feel, a fair freeze and a fair rank | first |
 | Spectator | live progress that keeps working, even if slightly behind | second |
 | Operator | to see cheating and recover from failures | third |
 
 ## 2. Requirements
 
-The core entities are the race, the player, the spectator and the leaderboard.
+The core entities are the passage, the race, the player, the spectator and the leaderboard.
 
 ### Functional requirements
 
-1. List open public races, create one and join it while seats are free.
-2. Get the same prompt and the same start time as every other player.
-3. Type, see your own progress at once and others' progress live.
-4. Finish and get a rank with speed and accuracy.
-5. Watch a running race without joining it.
-6. View a leaderboard ordered by wins, and a past race's result.
-7. Reconnect to a running race without losing confirmed progress.
+1. Pick a language and be matched into a race of 2 to 8 players.
+2. Get the same passage and the same start time as everyone in the race.
+3. See your own typing at once, and the others' progress and errors live.
+4. After a wrong character, be unable to type for 1 second.
+5. Win by finishing first; every player gets a rank, speed and accuracy.
+6. Watch a running race without joining it.
+7. View a leaderboard that ranks players by score.
+8. Reconnect to a running race without losing confirmed progress.
 
 ### Non-functional requirements
 
 | Quality | Target | Why it matters |
 | --- | --- | --- |
-| Typing feel | your own character appears immediately, drawn by the client | waiting for a server round trip would feel broken |
-| Shared progress | a player's input is visible to others in about 200ms, for players on a reasonable network | a race feels live when you see rivals move; a slow connection cannot be designed away |
-| Result correctness | races and outcomes are strongly consistent: one writer per race, results committed exactly once | a rank that changes after it is shown destroys trust |
-| Fairness | the same start time, and a bounded credit for upload delay, so that round trips of 30ms and 200ms compete fairly | arrival order alone favors the closer player |
+| Typing feel | your own character, and your own freeze, appear immediately | waiting for a server round trip would feel broken |
+| Shared progress | a player's progress and errors are visible to others in about 200ms, on a reasonable network | a race feels live when you see rivals move and stumble |
+| Fairness | the same start, a freeze of the same length for everyone, and a bounded credit for upload delay | a player with a 200ms round trip must compete with one at 30ms |
+| Result correctness | races and outcomes are strongly consistent: one writer per race, results committed exactly once | a winner that changes after being announced destroys trust |
 | Spectating | highly available and eventually consistent; never affects the race | watchers can far outnumber players |
 | Durability | confirmed input survives the loss of one service instance | a crash should pause a race, not erase it |
 | Privacy | only a display name is public | typing rhythm can identify a person |
@@ -60,15 +62,17 @@ The core entities are the race, the player, the spectator and the leaderboard.
 
 | Question | Decision | Revisit when |
 | --- | --- | --- |
-| Race size | races stay small, so every live update carries every position | larger races are asked for |
+| Race size | 2 to 8 players, so every live update carries every player | larger races are asked for |
+| Winning | the first player to finish wins | a mode scored on accuracy is wanted |
+| Mistakes | a wrong character freezes that player for 1 second | players ask for another mode |
+| Getting into a race | pick a language, then be matched | players ask to choose races or invite friends |
 | What the 200ms target means | others see your progress within it, on a reasonable network | players report that confirmation itself feels slow |
-| Mistakes | they must be corrected before a player can finish | players ask for another mode |
-| Leaderboard | ranks by wins | players ask for a skill rating |
-| Visibility | races are public first | private races by link are wanted |
+| Leaderboard | ranks players by score, per language | score rewards volume more than skill |
+| Watching | any running race can be watched | private races are wanted |
 
 ### Out of scope
 
-Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaking, private races by link, custom user prompts, team races and paid entry. Each adds its own abuse and fairness problems.
+Voice or chat, tournaments and brackets, a full skill rating system, private races by invitation, passages written by users, team races and paid entry. Each adds its own abuse and fairness problems.
 
 ## 3. The system in one picture
 
@@ -76,86 +80,75 @@ Voice or chat, tournaments and brackets, skill ratings and skill-based matchmaki
 
 - **Authority:** one race service instance owns each live race. Only it can accept input and write results.
 - **Start:** the owner fixes a start time in server time, and each client counts down to it on its own estimate of that time.
-- **Order:** the owner handles a race's input one batch at a time and numbers what it applies. Rank comes from credited time, not from that order.
+- **Freeze:** the client freezes itself the moment it sees a wrong character. The server applies the same rule to the validated times and decides what counts.
+- **Winner:** the earliest credited finish time, not the first packet to arrive.
+- **Order:** the owner handles a race's input one batch at a time and numbers what it applies.
 - **Storage:** input is appended to the event log before it is acknowledged. Results and the scoring record go to the database in one transaction.
 
 ### The parts
 
 <Workflow client:visible flow={typingRacePlatformFlow} title="The platform" height={430} />
 
-- **Client** removes the typing delay by drawing input locally. It is never trusted for results.
+- **Client** removes the typing delay and applies the freeze at once. It is never trusted for results.
 - **Gateway** solves sign-in, rate limits and finding the instance that owns a race.
-- **Race service** solves consistency: each live race has exactly one owner holding its state in memory.
+- **Race service** solves consistency: each race has exactly one owner, from the waiting room to the result.
 - **Event log** solves crash recovery. Memory is the working copy; the log is what another instance rebuilds it from.
-- **Database** holds what must outlive the race, and the owner lease.
+- **Database** holds what must outlive the race, the open races that matchmaking fills, and the owner lease.
 - **Live channel** decouples racing from watching.
 - **Spectator service** carries the watching load, so it can be scaled or restarted without touching a race.
 
-There is no separate leaderboard service, results worker or lock service. The race owner writes results and win counts in one transaction, and the database also holds the lease.
+There is no separate matchmaking, leaderboard or lock service at the start. Matching is a conditional join of an open race, the leaderboard is an indexed query, and the database holds the lease.
 
-### What differs from a common first sketch
+### Coming from a turn-based board game
 
-A first sketch of this system often looks reasonable and fails in the details. These are the places this design departs from one.
+A real-time online board game shares much of this shape.
 
-| Common first sketch | This design | Reason |
-| --- | --- | --- |
-| One message per keystroke, each accepted or refused | small numbered batches and one cumulative acknowledgement | fewer messages, and retries become safe |
-| The message carries a key | it carries the text typed and its position | phone keyboards, autocorrect and input method editors do not map cleanly to key presses |
-| Joining is a socket call | joining is a repeatable request that reserves a seat, then a socket connects | seat limits need a strongly consistent answer, and a reconnect must not take a second seat |
-| Spectating is a read request that pushes state | one snapshot request plus a one-way live stream | a plain request returns once |
-| The event stream holds race state in memory | the owner holds state; the log holds accepted input | one clear writer, and recovery by replay |
-| Two race service instances, no ownership rule | a lease and an epoch per race | two owners would give two different results |
-| Pub/sub between services | kept for snapshots only | it can drop messages, so nothing that must arrive goes through it |
-| Outcome stored on the race | one result per participant | rank, speed and accuracy belong to a player in a race |
-| Win count on the user, no leaderboard path | win counts updated in the result transaction, read through an index | a retry must never count a win twice |
-| Median round-trip time noted, not used | used for a capped finish-time credit | this is the fairness mechanism |
+| Carries over | Changes |
+| --- | --- |
+| rooms, matchmaking and one authority per match | up to 8 players act at the same time, with no turns |
+| live state pushed to players and watchers | many inputs per second from each player, not one move at a time |
+| reconnect to a match in progress | a timed penalty that must feel instant and be checked later |
+| results and a leaderboard | network delay decides close finishes unless it is corrected |
 
 ## 4. Data model and stores
 
 | Record | Key fields | Where | Why |
 | --- | --- | --- | --- |
-| Prompt | promptId, text, language, length | database, cached | reused across races, never edited once used |
-| Race | raceId, promptId, status, startsAt, timeLimit (5 minutes), maxPlayers, playerCount, ownerId, ownerEpoch, leaseUntil | database | the authority on a race's stage and owner |
-| RaceParticipant | raceId, userId, joinedAt, state, position, correctChars, typedChars, clientElapsed, arrivalTime, creditApplied, creditedTime, speed, accuracy, rank, flags | database, one per player per race | the raceId and userId pair is unique, so a repeated join changes nothing |
+| Passage | passageId, language, text, length | database, cached | generated once, never changed after a race uses it |
+| Race | raceId, passageId, language, skillBucket, status, fillDeadline, startsAt, timeLimit (5 minutes), playerCount, ownerId, ownerEpoch, leaseUntil | database | the authority on a race's stage and owner, and the open seats |
+| RaceParticipant | raceId, userId, joinedAt, state, position, correctChars, errorCount, clientElapsed, arrivalTime, creditApplied, creditedTime, speed, accuracy, rank, points, flags | database, one per player per race | the raceId and userId pair is unique, so a repeated join changes nothing |
 | User | userId, displayName | database | identity only |
-| UserStats | userId, winCount, bestSpeed, racesCounted | database | updated with results; indexed for the leaderboard |
-| Applied input | raceId, raceSequence, userId, sequence, position, typed text including mistakes, clientElapsed, arrivalTime, creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
-| Live state | positions, error counts, clock samples, last sequence per player | race service memory | changes too often to write row by row |
+| UserStats | userId, language, score, winCount, bestSpeed, recentSpeed, racesCounted | database | score feeds the leaderboard; recent speed feeds matchmaking |
+| Typed input | raceId, raceSequence, userId, sequence, position, committed text, clientElapsed, arrivalTime, outcome (applied, wrong, ignored while frozen), creditApplied, ownerEpoch | event log, short retention | replay and cheat review |
+| Live state | positions, error counts, freeze end per player, clock samples, last sequence per player | race service memory | changes too often to write row by row |
 
 The participant record keeps the raw counts and times behind each result, so a rank can be explained and recomputed after the log has expired.
 
-Status becomes `waiting`, `countdown`, `running`, `finalizing`, `finished` or `cancelled`. Three states such as created, in progress and finished cannot express a closed lobby, the wait for late input or a race that never counted.
+A race moves through `waiting`, `countdown`, `running`, `finalizing` and `finished`, or ends as `cancelled`. Frozen is not a race status: it belongs to one player while the race keeps running.
 
-### Prompts
+### Passages
 
-A prompt is the text that everyone in a race types. It makes times comparable, gives the server something to check input against, drives each progress bar and is the basis for speed and accuracy.
+The game generates a passage for each race. It makes times comparable, gives the server something to check input against, drives each progress bar and is the basis for speed and accuracy.
+
+The proposal is to assemble each passage from a library of sentences that a person has reviewed, in the chosen language and to a similar length. This is predictable and cheap, and avoids showing players unreviewed generated text. The finished passage is stored with the race and never edited, so old results still make sense.
 
 | Kind | Example | In this version |
 | --- | --- | --- |
 | Short sentence | `The quick brown fox jumps over the lazy dog.` | yes |
 | Everyday paragraph | `The morning train was late, so we walked along the river and talked about lunch.` | yes |
-| Numbers and symbols | `Order #4821 ships on 03/15 for $27.50 (tax included).` | possible later |
-| Code | `for (let i = 0; i < 10; i++) { total += i; }` | possible later |
-| Chinese | `今天天气很好，我们一起去公园散步。` | possible later |
+| Chinese | `今天天气很好，我们一起去公园散步。` | yes, as its own language |
+| Code | `for (let i = 0; i < 10; i++) { total += i; }` | open question |
 
-Chinese is typed through an input method, and a words-per-minute figure fits it poorly, so it would be scored in characters per minute.
+Chinese is typed through an input method, so only committed characters are judged, and speed is shown in characters per minute.
 
 #### One race, worked through
 
 The race uses the first example, which is 44 characters long.
 
-1. At the countdown every player receives the text. Watchers see it only after the start.
-2. A player types `The quikc`. The server accepts `The qui`, and the position stops at the first wrong letter.
-3. The player deletes `kc`, types `ck` and carries on.
-4. The player finishes with a credited time of 12 seconds. Speed is 44 characters divided by 5, or 8.8 words in 0.2 minutes: 44 words per minute. Accuracy is 44 correct characters of 46 typed, about 96%.
-
-#### Where prompts come from
-
-- Start with a small library, reviewed by a person, of text the platform is allowed to use.
-- When a race is created, pick one at random in the right language and of a similar length to the others.
-- Avoid one that a player in the race has seen recently, where the library is large enough.
-- Never edit a prompt that a race has used. A correction becomes a new prompt, so old results still make sense.
-- Do not accept text written by users in this version, which would need moderation.
+1. At the countdown every player receives the passage. Watchers see it only after the start.
+2. A player types `The qui` and then `k` where `c` belongs. The position stays at `The qui` and the player is frozen for 1 second.
+3. Keys pressed during that second do nothing. The player then types `c` and carries on.
+4. The player finishes with a credited time of 12 seconds, the frozen second included. Speed is 44 characters divided by 5, or 8.8 words in 0.2 minutes: 44 words per minute. Accuracy is 44 correct of 45 judged characters, about 98%.
 
 ## 5. The core flow, from start to finish
 
@@ -165,38 +158,82 @@ The race uses the first example, which is 44 characters long.
 
 Every stage change is a conditional update from the expected previous stage, so a repeated or late command does nothing.
 
+### The life of a player in a race
+
+<Workflow client:visible flow={typingRacePlayerFlow} title="Player states" height={330} />
+
+| Transition | Client sends | Server sends |
+| --- | --- | --- |
+| none to waiting | a request to play in a language | race, seat and socket ticket, then lobby updates |
+| waiting to countdown | clock pings | start time, passage and time limit |
+| countdown to racing | nothing; the start time arrives on the client's clock | nothing is needed |
+| racing to frozen | the batch holding the wrong character, sent at once | acknowledgement with the confirmed position and time left frozen; a snapshot showing the error to everyone |
+| frozen to racing | nothing; the second ends on the client's clock | nothing is needed |
+| racing to finished | the batch holding the last character, sent at once | provisional rank, then the final result |
+| racing to unfinished | nothing | the result when the time limit passes or the player has left |
+
 ### The life of a keystroke
 
 <Workflow client:visible flow={typingRaceInputFlow} title="From key press to everyone's screen" height={430} />
+
+### Every write path
+
+| Write | Written by | Where | Made safe by |
+| --- | --- | --- | --- |
+| Join or create a race | race service | database | conditional seat update, unique open race per language and bucket |
+| Leave before the start | race service | database | removing a seat that is already gone does nothing |
+| Stage change | owner | database | expected previous stage and owner epoch |
+| Typed input | owner | event log | player sequence number and owner epoch |
+| Live snapshot | owner | live channel | epoch and version; any one can be lost |
+| Results, scores and wins | owner | database | one transaction, tied to the move to `finished` |
+| Lease renewal and takeover | race service | database | conditional update on owner and expiry |
 
 ### When things go wrong
 
 | Case | What happens |
 | --- | --- |
-| Two players take the last seat | the seat count is raised only if below the limit; one join succeeds, the other is told the race is full |
-| Join repeated after a timeout | the unique race and user pair returns the existing seat |
-| Join after the countdown began | refused as a player, offered as a spectator |
-| Too few players at start time | the race is cancelled, or the player is offered a solo run that is not ranked |
-| Player closes the tab before the start | the seat is released after a short grace period |
-| Player disconnects while racing | the seat is kept until the time limit; reconnecting returns the confirmed position |
+| Two players take the eighth seat | the seat count is raised only if below the limit; the other is matched into the next race |
+| Request to play repeated after a timeout | the existing seat is returned |
+| Only one player when the fill deadline passes | matchmaking widens the search; no ranked race starts with one player |
+| A player leaves during countdown and one remains | the race is cancelled and the remaining player is matched again |
+| Player disconnects while racing | the seat is kept until the time limit; reconnecting returns position and any freeze left |
 | Same user in two tabs | the newest connection takes over and the older one is closed |
-| Duplicate batch | the sequence number is already applied, so the same acknowledgement is sent again |
+| Duplicate batch | already applied, so the same acknowledgement is sent again and no second freeze starts |
 | Missing batch | later batches are refused and the client resends from the last applied number |
-| Wrong character | position does not advance past it until corrected; the mistake counts against accuracy |
-| Paste or a large jump | refused; repeated attempts flag the participant |
+| Key pressed while frozen | ignored; it neither lengthens the freeze nor counts against accuracy |
+| Wrong last character | freezes like any other; the player has not finished |
+| Several characters committed at once | judged in order up to the first wrong one, which freezes; the rest are dropped |
+| Paste or a very large commit | refused; repeated attempts flag the player |
 | Input before the start time | refused |
 | Input after the time limit | accepted only if its credited time is inside the limit |
-| Nobody finishes | rank by confirmed position, then accuracy |
-| Everyone leaves | the race is cancelled and no result is counted |
-| Exact tie | higher accuracy wins; still equal means a shared rank |
+| Nobody finishes | rank by confirmed position, then fewer errors; there is no winner |
+| Everyone leaves | the race is cancelled and nothing is counted |
+| Exact tie | fewer errors wins; still equal means a shared rank |
 | Event log unavailable | the owner stops acknowledging, clients show that they are reconnecting, and a race that cannot recover is cancelled |
 | Database unavailable at the finish | results stay provisional; the owner retries and the log is kept until the commit succeeds |
 | Live channel drops a snapshot | the next snapshot replaces it |
 | Snapshots stop for a watched race, including a lost final one | the spectator service reads the race from the database, then sends the result, the cancellation or a paused notice |
 | A player reaches an instance that does not own the race | it refuses, and the gateway looks up the owner again |
+| Gateway restarts | clients reconnect through another gateway and resume from the last acknowledged number |
+| New version is deployed | an instance stops taking new races, finishes the ones it owns and then exits |
 | Slow spectator connection | older unsent snapshots are discarded and only the newest is sent |
 
 ## 6. The algorithms, step by step
+
+Apart from the game rules, the methods here are proposals.
+
+### Matchmaking for 2 to 8 players
+
+The waiting room is simply a race in `waiting`.
+
+1. A player asks to play in a language. A player who already holds a live seat gets it back.
+2. The player's skill bucket comes from their recent speed in that language. New players start in a middle bucket, and there are only a few broad buckets.
+3. The service joins the open race for that language and bucket, or creates one with a fill deadline. Only one open race per language and bucket may exist, so a player who loses a race to create it joins the winner's.
+4. The owner starts the countdown as soon as 8 seats are filled, or at the deadline with at least 2.
+5. With 1 player at the deadline, the player moves to an adjacent bucket's open race if someone is waiting there; otherwise the deadline is extended.
+6. After a longest acceptable wait, the player is offered an unranked solo run.
+
+Broad buckets and a deadline trade match quality for waiting time. Many narrow buckets would leave every room half empty.
 
 ### A shared start
 
@@ -207,11 +244,45 @@ Sending "go" and starting on arrival gives the closer player a head start. Inste
 3. It trusts the samples with the shortest round trips, which have the least room for error.
 4. It counts down on a clock that does not jump when the system time changes.
 
-The prompt is sent when the countdown begins, so that a slow download does not delay anyone. This gives every player a few seconds to read it. Hiding it until the start is possible, but then the network decides who reads first.
+The passage is sent when the countdown begins, so that a slow download does not delay anyone. This gives every player a few seconds to read it.
+
+### The freeze
+
+Where the freeze is enforced decides whether it is fair.
+
+| Option | Effect | Verdict |
+| --- | --- | --- |
+| The server starts a timer and sends "unfrozen" | the player waits 1 second plus a round trip, so distant players are punished more | rejected |
+| The server requires 1 second between arrivals | fair to distance, but a network stall that bunches two messages punishes an honest player | rejected as a rule, kept as a warning signal |
+| The client freezes on its own clock and the server checks the times | the same length for everyone; a modified client has some room to cheat | chosen |
+
+**How the client learns it is frozen:** it has the passage, so it sees the wrong character and freezes at once, with no message. It sends that batch immediately. The acknowledgement carries the confirmed position and the time left. If the server finds an error that the client missed, it sends `player.frozen` and the client rolls back. Time left is sent as a duration, never as a wall-clock time.
+
+**How the server enforces it:** input carries the client's elapsed time since the start. The owner applies these rules.
+
+```ts
+const frozenUntil = errorClientElapsed + freezeDuration;
+const typedWhileFrozen = clientElapsed < frozenUntil;
+const claimsTheFuture = clientElapsed > elapsedAtArrival;
+const arrivedTooSoon = elapsedAtArrival - errorArrival < freezeDuration - jitterTolerance;
+```
+
+- Input typed while frozen is ignored.
+- Input that claims a time later than its arrival is refused.
+- Input that arrives suspiciously soon after the error is accepted and counted. A network stall can cause this once; a player for whom it keeps happening right after errors is flagged, and the result is held for review.
+- No server timer is needed. The freeze is derived from the recorded error, so it survives a replay.
+
+**How the penalty counts:** the frozen second simply passes on the race clock, so it is already inside the finish time. Nothing is added afterwards. Each error also lowers accuracy.
 
 ### A fair finish
 
-The client knows when the player finished but can lie. The server cannot be lied to about arrival, but arrival includes upload delay. So the server believes the client only inside a window it controls.
+| Measure finish time by | Strength | Weakness |
+| --- | --- | --- |
+| Server arrival | cannot be faked | favors players close to the server |
+| Client's own time | ignores distance | can simply be invented |
+| Client time, accepted only inside a window the server measures | corrects most of the upload delay | a cheater can gain up to the window |
+
+The third is the choice.
 
 ```ts
 const allowance = Math.min(medianRoundTrip / 2, allowanceCap);
@@ -223,15 +294,16 @@ For example, player A has a 30ms round trip and player B 200ms, and both finish 
 
 - The server measures the round trip itself. A player who delays replies to look slower gains at most the cap.
 - A batch delayed much longer than usual gets only the usual credit. This design accepts that.
-- The race stays in `finalizing` for at least the cap after the last needed input, and ranks shown before then are marked provisional.
+- The first finish to arrive is not yet the winner. The winner is announced as final once the cap has passed beyond its credited time, so no later arrival can beat it.
 
-### Speed and accuracy
+### Ranking and score
 
-- Speed: correct characters divided by five, per minute of credited time, the common words-per-minute convention.
-- Accuracy: correct characters typed divided by all characters typed, so corrected mistakes still count.
-- Rank: finishers first, ordered by credited time; then everyone else by confirmed position. Accuracy breaks ties.
+- **Within a race:** finishers by credited time, so the first of them wins. Players who did not finish follow, by confirmed position and then fewer errors.
+- **Speed:** correct characters divided by five, per minute of credited time, the common words-per-minute convention.
+- **Accuracy:** correct characters divided by all judged characters.
+- **Score:** a player earns one point for each player ranked below them. Winning a race of 8 is worth 7 points, and winning a race of 2 is worth 1.
 
-A player must correct every error to finish, so credited time already punishes mistakes. A blended score is harder to explain to a player who finished first.
+Points are easy to explain and reward beating more people. They also reward playing often. A skill rating fixes that but is harder to explain, so it waits until volume visibly dominates the leaderboard.
 
 ### One order per race
 
@@ -246,65 +318,80 @@ The owner takes all players' batches for a race from one queue, one at a time. E
 - Before reading the log, the new owner records its epoch there. From that moment the log refuses appends from an older epoch, checked in the same atomic step as the append, so nothing can arrive behind the replay. Result writes are conditional on the epoch too.
 - An owner that cannot renew its lease stops accepting input before the lease runs out.
 - A log that copies to its replica after replying can lose the newest entries on failover. Clients therefore keep their input until the race ends, and resend from whatever number the new owner reports.
-- The log keeps every applied batch, mistakes included, with the client time, arrival time and credit applied. Round-trip samples live only in memory, so without the recorded credit a new owner could rank the same race differently, and without the mistakes it would overstate accuracy.
-- The start time is shared between instances, so their clocks must be synchronized. A gap between the old and new owner's clocks would favor input from one side of the takeover. If the gap exceeds a set tolerance, do not rank the race.
+- The log keeps every judged batch, wrong characters included, with the client time, arrival time and credit applied. Replay therefore restores positions, error counts and freezes, and ranks the race the same way.
 - The new owner has no round-trip samples, so it measures each reconnecting player again before accepting their input. Replayed input keeps the credit already recorded.
-- Input typed during the outage arrives late and receives only the capped credit. If the outage was on the server side and long enough to change places, cancel the race instead of ranking it.
+- The start time is shared between instances, so their clocks must be synchronized. If the old and new owner's clocks differ by more than a set tolerance, do not rank the race.
+- If the outage was long enough to change places, cancel the race instead of ranking it.
+- A race still waiting for players can simply be cancelled and its players matched again.
 
 ## 7. Read and query paths
 
-### Discovering races
-
-A paged list of public races in `waiting`, read from the database through an index on status and creation time. It may be slightly stale, because the join request is what decides whether a seat exists.
+| Read | Source | Freshness |
+| --- | --- | --- |
+| Your waiting room | owner, pushed on the socket | as players join |
+| Your race while playing | your own client, plus snapshots from the owner | own typing immediate, others about 200ms |
+| Resume after a reconnect | owner memory | exact |
+| Running races to watch | database | slightly stale |
+| A watched race | live channel through the spectator service | slightly behind |
+| A finished race | database | exact |
+| Leaderboard and your own place | database | updated when a race finishes |
 
 ### Watching a race
 
-1. The watcher asks for the race and gets its stage, start time and player list.
+1. The watcher picks a running race in a language, and gets its stage, start time and players.
 2. It opens a one-way stream. The spectator service subscribes to that race's channel once, however many watch.
-3. Races are small enough that each snapshot carries every position. The owner publishes a full snapshot on a steady tick, even when nothing changed, marked with its epoch and a rising version. A new watcher is current after one tick. Watchers and players order snapshots by epoch first and version second, so a new owner is never mistaken for old news.
+3. With at most 8 players, each snapshot carries every position, error count and freeze. The owner publishes one on a steady tick and straight after an error, marked with its epoch and a rising version. Watchers and players order snapshots by epoch first and version second.
 4. If snapshots stop for several ticks, the spectator service checks the race in the database. This also covers a final snapshot that never arrived.
 5. A finished race is read from the database.
 
-Watchers do not receive the prompt before the start, or a player could open a watching tab to read early.
+Watchers do not receive the passage before the start, or a player could open a watching tab to read early.
 
 ### Leaderboard
 
-There are two. The **race standing** is part of every live snapshot. The **global leaderboard** ranks users by wins, read from the indexed statistics, paged with a cursor made of win count and userId. Ranks can move between two pages, which is acceptable here.
+The **race standing** is part of every live snapshot. The **global leaderboard** ranks players by score within a language.
+
+- Scores are updated in the same transaction that finishes the race, so a retry cannot count twice.
+- At first it is a query on an index of language and score, paged with a cursor of score and userId. Your own place is a count of the players above you.
+- When those reads grow expensive, keep a sorted set per language in the in-memory store. Write each player's total score into it after the commit, rather than adding to it, so repeating the write is harmless, and rebuild it from the database if lost.
 
 ## 8. Security, abuse and privacy
 
 | Risk | What the design does | What stays unsolved |
 | --- | --- | --- |
-| Client reports a false finish | the server holds the prompt, checks every character and bounds the time | a program that types like a person |
-| Paste or script input | refuse jumps; flag speeds and rhythms outside human range for review | a patient, slow bot |
+| Client skips the freeze | ignores input claiming to be inside it, refuses future times, flags arrivals that are repeatedly too soon | a careful cheat that stays within normal network behaviour |
+| Client reports a false finish | the server holds the passage, checks every character and bounds the time | a program that types like a person |
+| Paste or script input | refuse large commits; flag speeds and rhythms outside human range | a patient, slow bot |
 | Faked latency | the server measures it and caps the credit | gains up to the cap |
-| Reading the prompt early | watchers get it only after the start; players all get it at the countdown | a player can hand the text to a bot during the countdown |
-| Win farming with extra accounts | count wins only for signed-in races with enough distinct players | coordinated groups |
+| Reading the passage early | watchers get it only after the start; players all get it at the countdown | a player can hand the text to a bot during the countdown |
+| Deliberately losing to reach easier rooms | bucket by recent speed over several races, and flag sharp drops | patient manipulation |
+| Score farming with extra accounts | count points only between signed-in players, and flag the same group meeting repeatedly | coordinated groups |
 | Join and connection floods | rate limits per user and address at the gateway; one live seat per user | large distributed attacks |
-| Hijacked socket | a short-lived ticket bound to user and race, issued by the join request | a compromised device |
+| Hijacked socket | a short-lived ticket bound to user and race | a compromised device |
 | Rhythm data exposure | keep raw input only until results and a short review window pass | review cases kept longer need a rule |
 | Account deletion | remove the display name and statistics; keep past results without identity | backups expire on their own schedule |
 
-Guests may race and watch. Only signed-in players appear on the global leaderboard.
+Guests may race and watch. Only signed-in players earn score.
 
 ## 9. The API
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
-| `GET /races` | client to server | status, cursor, limit | page of races | yes |
-| `POST /races` | client to server | settings, request key | race | yes, with the same key |
-| `PUT /races/:raceId/players/me` | client to server | none | seat and socket ticket | yes |
-| `DELETE /races/:raceId/players/me` | client to server | none | seat released | yes |
+| `PUT /matches/current` | client to server | language | race, seat and socket ticket | yes |
+| `DELETE /matches/current` | client to server | none | seat released before the start | yes |
 | `WS /races/:raceId/play` | both | ticket, last confirmed sequence | current snapshot | yes |
+| `lobby.update` | server to client | players, fill deadline | waiting room refreshed | yes |
 | `clock.ping`, `clock.pong` | both | timestamps | offset and round trip samples | yes |
-| `race.countdown` | server to client | startsAt, prompt, time limit | countdown begins | yes |
-| `input.batch` | client to server | sequence, position, text, clientElapsed | applied once | yes |
-| `input.ack` | server to client | lastSequence, position, rejection reason | client confirms or rolls back | yes |
-| `race.snapshot` | server to client | epoch, version, stage, positions | replaces any older one | yes |
-| `race.result` | server to client | ranks, speed, accuracy, provisional flag | final when the flag is off | yes |
+| `race.countdown` | server to client | startsAt, passage, time limit | countdown begins | yes |
+| `input.batch` | client to server | sequence, position, committed text, clientElapsed | applied once | yes |
+| `input.ack` | server to client | lastSequence, position, frozen time left, rejection reason | client confirms or rolls back | yes |
+| `player.frozen` | server to client | position, frozen time left | corrects a client that missed an error | yes |
+| `race.snapshot` | server to client | epoch, version, stage, each player's position, errors and freeze | replaces any older one | yes |
+| `race.result` | server to client | ranks, speed, accuracy, points, provisional flag | final when the flag is off | yes |
+| `GET /races` | client to server | language, status, cursor, limit | races to watch | yes |
 | `GET /races/:raceId` | client to server | none | race, and results once finished | yes |
 | `GET /races/:raceId/live` | server to client | none | stream of snapshots | yes |
-| `GET /leaderboard` | client to server | cursor, limit | page of players | yes |
+| `GET /leaderboard` | client to server | language, cursor, limit | page of players by score | yes |
+| `GET /leaderboard/me` | client to server | language | own score and place | yes |
 
 ## 10. Technology choices
 
@@ -312,10 +399,11 @@ Guests may race and watch. Only signed-in players appear on the global leaderboa
 | --- | --- | --- | --- |
 | Player connection | two-way socket | repeated requests | input and acknowledgements flow both ways all race |
 | Watcher connection | server-sent events | two-way socket | watchers only receive, and the browser reconnects the stream itself |
-| Live race state | memory of the owning instance | shared cache updated per keystroke | one writer, no network hop per check |
+| Live race state | memory of the owning instance | stateless instances over a shared cache | no network hop per character; the price is ownership, takeover and careful deploys |
+| Matchmaking | join an open race in the database | a queue and a matching service | one conditional update covers it at the start |
 | Recovery | append-only stream in an in-memory store | a durable log service | light to run; its replication lag is covered by client resend |
 | Snapshot fan-out | publish and subscribe in the same store | a message broker | delivery at most once is enough for replaceable snapshots |
-| Records and lease | one relational database | separate stores and a coordination service | transactions and conditional updates cover seats, stages, results and ownership |
+| Records, scores and lease | one relational database | separate stores and a coordination service | transactions and conditional updates cover seats, stages, results and ownership |
 
 ## 11. Scale on demand
 
@@ -324,47 +412,51 @@ Start with one race service instance, one spectator service instance, one databa
 | Trigger | Next step | What it costs |
 | --- | --- | --- |
 | A restart interrupting races is no longer acceptable | add a second race instance and turn on lease takeover | routing by owner, and failure drills |
-| One instance cannot confirm input within the target | spread races across more instances | uneven load when some races are larger |
+| One instance cannot confirm input within the target | spread races across more instances | uneven load, and draining before deploys |
+| Many players contend for the same open race | queue them in memory per language, with one matcher forming rooms | a queue to recover after a crash |
 | One race's watchers overload a spectator instance | add instances, each subscribing once per race | more connections to balance |
-| Larger races are asked for and full snapshots miss the progress target | send full snapshots less often with changes in between, or only the leading players and yourself | version gaps need handling |
-| Leaderboard reads compete with race writes | serve it from a cached ranked set or a read replica | it lags, and must be rebuildable |
+| Leaderboard reads compete with race writes | add the sorted set per language | it lags slightly and must be rebuildable |
 | One store limits the logs or channels | partition by raceId | more nodes to operate |
-| Players far from the region see slow confirmations | run race owners in more regions and assign each race to one | mixed-region races still have one far player |
+| Players far from the region see slow updates | run race owners in more regions and match nearby players first | smaller pools, and mixed-region races still have one far player |
 
 ## 12. Checking that it works
 
-- Simulate players with different and changing delays, and confirm that equal typing gets near-equal credited time.
-- Send duplicated, reordered and missing batches, and confirm one outcome.
-- Replay a recorded race log and compare the result with the original.
-- Stop the owner in countdown, running and finalizing; resume the old one during replay and after it, and confirm its writes are refused.
-- Take over a watched race and confirm that watchers accept the new owner's snapshots.
-- Drop the final snapshot and confirm that watchers still receive the result.
-- Race many joins for the last seat.
-- Add a large crowd of watchers and confirm that confirmation time for players does not move.
-- Measure time from input to acknowledgement and to other screens, split by round trip.
+- Type during a freeze, claim future times and send input too soon after an error, and confirm each rule.
+- Stall a connection around an error and confirm an honest player is not punished or held for one occurrence.
+- Simulate players with different and changing delays, and confirm that equal typing gets near-equal credited time and the same freeze length.
+- Send duplicated, reordered and missing batches, and confirm one outcome and one freeze per error.
+- Send many players to matchmaking at once and confirm no room exceeds 8 and no ranked race starts below 2.
+- Stop the owner in waiting, countdown, running, during a freeze and in finalizing; resume the old one and confirm its writes are refused.
+- Replay a recorded race log and compare positions, freezes and ranks with the original.
+- Take over a watched race, and drop the final snapshot, and confirm watchers stay correct.
+- Finish a race twice over and confirm scores are counted once.
 
 ## 13. Limits of this design
 
 - Fairness is bounded, not perfect: players beyond the cap are still behind, and upload delay is only estimated from half the round trip.
-- Server checks stop crude cheating, not a convincing bot.
+- The freeze trusts client times within limits. A skilful modified client can shorten some freezes and is caught only by pattern.
 - The shared start relies on an estimate of server time. Where upload and download delays differ, a countdown can run slightly early or late.
+- With few players online in a language, rooms are small, slow to fill or uneven in skill.
+- Server checks stop crude cheating, not a convincing bot.
 - Recovery pauses a race; some outages end in a cancelled race.
 - Acknowledged input can still be lost if the log store fails over and that player never reconnects to resend it.
-- One owner per race limits how large a single race can grow.
 - Nothing here has been built or measured.
 
 ## Open questions
 
-- What exact player limit keeps a race small?
-- How large should the latency credit cap be?
-- Do win counts reset by season?
-- May guests race? This design assumes yes, outside the global leaderboard.
+- After a freeze, the player types the correct character, with nothing to delete. Is that the intended rule?
+- Once there is a winner, do the others keep typing until the time limit? This design assumes yes.
+- Are the languages only human languages, or programming languages too?
+- How long are the fill deadline and the longest acceptable wait?
+- How large should the latency credit cap and the jitter tolerance be?
+- Do scores reset by season?
+- May guests race? This design assumes yes, without earning score.
 
 ## What to do on Monday
 
-1. Build one race on one instance with a server start time, numbered batches and a server check. No log and no watchers yet.
-2. Add the capped finish credit and test it with injected delay.
-3. Add the event log and prove that replay reproduces the result.
+1. Build one race on one instance with a server start time, numbered batches, a server check and the freeze rules.
+2. Add the capped finish credit and test it, with the freeze, under injected delay and stalls.
+3. Add matchmaking by joining an open race, then the event log, and prove that replay reproduces the result.
 
 ## Sources
 
