@@ -498,15 +498,23 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "id": "claim",
       "title": "Claim",
       "subtitle": "Epoch goes up",
-      "detail": "After the lease expires, another instance takes the race with a conditional update that raises the owner epoch.",
+      "detail": "After the lease expires, another instance takes the race with a conditional database update that raises the owner epoch.",
       "kind": "gate",
       "icon": "shield"
+    },
+    {
+      "id": "seal",
+      "title": "Seal",
+      "subtitle": "Log takes new epoch",
+      "detail": "Before reading anything, the new owner records its epoch in the log. The old owner can no longer append, so the replay misses nothing.",
+      "kind": "gate",
+      "icon": "layers"
     },
     {
       "id": "replay",
       "title": "Replay",
       "subtitle": "Rebuild memory",
-      "detail": "It reads the race row and replays the event log in order. The same input always gives the same state.",
+      "detail": "It reads the race row and replays the event log in race sequence order, using the recorded credit. The same input always gives the same state.",
       "kind": "core",
       "icon": "refresh"
     },
@@ -514,7 +522,7 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "id": "resume",
       "title": "Reconnect",
       "subtitle": "Resend the rest",
-      "detail": "Clients reconnect, learn the last applied sequence number and resend everything after it. Duplicates are ignored.",
+      "detail": "Clients reconnect, are measured for round-trip time again, learn the last applied sequence number and resend everything after it. Duplicates are ignored.",
       "kind": "service",
       "icon": "send"
     },
@@ -522,7 +530,7 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "id": "fence",
       "title": "Fence",
       "subtitle": "Old owner refused",
-      "detail": "If the old instance wakes up, its log appends and result writes carry the old epoch and are rejected.",
+      "detail": "If the old instance wakes up at any point after the seal, its log appends and result writes carry the old epoch and are rejected.",
       "kind": "risk",
       "icon": "approve"
     }
@@ -539,18 +547,26 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
     },
     {
       "from": "claim",
-      "to": "replay",
+      "to": "seal",
       "via": [
         "r",
         "l"
       ]
     },
     {
-      "from": "replay",
-      "to": "resume",
+      "from": "seal",
+      "to": "replay",
       "via": [
         "b",
         "t"
+      ]
+    },
+    {
+      "from": "replay",
+      "to": "resume",
+      "via": [
+        "sl",
+        "rt"
       ]
     },
     {
@@ -573,17 +589,21 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "x": 290,
       "y": 0
     },
-    "replay": {
+    "seal": {
       "x": 580,
       "y": 0
     },
-    "resume": {
+    "replay": {
       "x": 580,
-      "y": 140
+      "y": 150
+    },
+    "resume": {
+      "x": 290,
+      "y": 150
     },
     "fence": {
-      "x": 290,
-      "y": 140
+      "x": 0,
+      "y": 150
     }
   },
   "tall": {
@@ -595,17 +615,21 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "x": 0,
       "y": 108
     },
-    "replay": {
+    "seal": {
       "x": 0,
       "y": 216
     },
-    "resume": {
+    "replay": {
       "x": 0,
       "y": 324
     },
-    "fence": {
+    "resume": {
       "x": 0,
       "y": 432
+    },
+    "fence": {
+      "x": 0,
+      "y": 540
     }
   }
 };
