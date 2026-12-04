@@ -1,0 +1,259 @@
+---
+title: "Design a payment system"
+description: "A 45 minute system design of card payments: authorize, hold and daily capture, unknown outcomes, a ledger, the API and scale to 10,000 per second."
+pubDate: 2026-12-04
+kind: technical
+tags: [system-design, payments]
+draft: true
+protected: true
+---
+
+import Workflow from '../../components/workflow/Workflow';
+import {
+  paymentPlatformFlow,
+  paymentAuthorizeFlow,
+  paymentStateFlow,
+  paymentUnknownFlow,
+  paymentBatchFlow,
+} from '../../data/paymentSystemFlows';
+
+A merchant asks to charge a card. An external processor approves or declines in real time, the approved amount is held, and a daily batch captures the holds. The system must take 10,000 payments per second without charging twice or losing a record. This is a design, not a running system.
+
+| Walkthrough | Minutes |
+| --- | --- |
+| 1. Requirements | 5 |
+| 2. Architecture and data | 8 |
+| 3. Workflows | 14 |
+| 4. API | 8 |
+| 5. Scale and SLA | 7 |
+| 6. Trade-offs and wrap up | 3 |
+
+## 1. Requirements
+
+**Functional**
+
+1. Authorize a card payment through the external processor and hold the amount.
+2. Capture all eligible holds in a daily batch.
+3. Void before capture; refund in full or in part after it.
+4. Show merchants the state of every payment and push changes to them.
+5. Keep a ledger that explains every amount.
+
+**Non-functional**
+
+- Never hold or charge twice for one intent, whatever gets retried.
+- Never lose an acknowledged payment.
+- 10,000 authorizations per second at peak.
+- Keep working, safely, when the processor is slow or down.
+
+**Out of scope:** storing raw card numbers, currency conversion, fraud scoring, paying merchants' banks.
+
+The processor gives the merchant's page a card token, so card numbers never reach this system. That shrinks what has to be protected.
+
+## 2. Architecture and data
+
+<Workflow client:visible flow={paymentPlatformFlow} title="Architecture" height={520} />
+
+The one idea to say out loud: **write down what we intend to do before we do it, and give every step a name that makes a repeat harmless.**
+
+PostgreSQL, sharded by merchant, holds all money state. A change, its ledger entries and its outgoing event commit together. Kafka spreads capture work and carries events. Redis does rate limits only, so losing it cannot lose or double a payment.
+
+### Records
+
+| Record | Rule it enforces |
+| --- | --- |
+| payment: amount, currency, status, hold expiry | status moves only by conditional update |
+| idempotency key: merchant, key, request hash | one key, one payment |
+| ledger entries: account, debit or credit, amount | balance to zero, never edited |
+| refund: payment, amount, status, key | total stays within the captured amount |
+| batch run and chunk: date, shard, status, totals | one run per shard and day, one active chunk per payment |
+| outbox event: type, published flag | committed changes get published |
+
+Amounts are integers in the smallest currency unit.
+
+### The ledger, for a 100.00 payment
+
+A fee of 3.00 is only an example.
+
+| Moment | Debit | Credit |
+| --- | --- | --- |
+| Authorized | card holds pending 100.00 | merchant pending 100.00 |
+| Captured, release the hold | merchant pending 100.00 | card holds pending 100.00 |
+| Captured, record the money | processor receivable 100.00 | merchant payable 97.00, fee revenue 3.00 |
+| Voided or expired | merchant pending 100.00 | card holds pending 100.00 |
+| Refunded in full, fee kept | merchant payable 100.00 | processor receivable 100.00 |
+| Settlement received | cash 100.00 | processor receivable 100.00 |
+
+Held money sits in pending accounts: visible, but never counted as earned.
+
+## 3. Workflows
+
+### Authorize and hold
+
+<Workflow client:visible flow={paymentAuthorizeFlow} title="Authorize" height={320} />
+
+A crash after step 2 or 3 leaves a pending payment. The resolver finds it once the call deadline has passed. Nothing is lost, because the intent was committed first.
+
+### Payment states
+
+<Workflow client:visible flow={paymentStateFlow} title="Payment states" height={460} />
+
+Every move is a conditional update: change the status only if it is still the expected one. When a void and the batch race for one payment, exactly one wins and the other gets a conflict.
+
+A void also calls the processor. The payment stays `voiding` until confirmed, and an unclear answer is looked up the same way as an authorization.
+
+### The processor does not answer
+
+<Workflow client:visible flow={paymentUnknownFlow} title="Unknown outcome" height={380} />
+
+This is the case to spend time on.
+
+| What happened | Safe response |
+| --- | --- |
+| Nothing was sent, such as a full connection pool | fail with 503; a retry is harmless |
+| Connection dropped while sending | repeat with the **same** reference |
+| Deadline passed with no answer | mark unknown and look it up |
+| An approval lands after we reversed and failed | the resolver checks the reference again later and reverses again |
+
+The design assumes the processor drops duplicate references and can report on a reference. **Confirm both before building.** Without them, no retry is safe, and a timed out payment waits for a person or for the hold to expire.
+
+### Daily batch capture
+
+<Workflow client:visible flow={paymentBatchFlow} title="Daily capture" height={320} />
+
+| Failure | Why nothing doubles |
+| --- | --- |
+| The scheduler fires twice | the run record for that day and shard already exists |
+| A worker dies before submitting | the message is delivered again |
+| A worker dies after submitting | the next worker asks for the chunk's status first |
+| Results arrive twice | only a payment still capturing accepts one |
+| One bad payment in a chunk | it fails alone; the rest are captured |
+| The run is late | holds closest to expiry were claimed first |
+
+Holds do not last forever. Stripe documents windows of about 5 to 7 days for most online card payments, varying by card network and by who started the payment. A daily batch leaves room to rerun, and each payment still stores its own expiry time.
+
+### Refunds and reconciliation
+
+A refund has its own idempotency key and follows the same pending, call, record pattern. The payment row is locked while the refund total is checked.
+
+Reconciliation compares the settlement report with the ledger by reference. A result we missed is applied, an entry missing from the report waits one cycle, and a wrong amount goes to a person.
+
+## 4. API
+
+Every request that changes something needs an `Idempotency-Key` header.
+
+| Method and path | Purpose | Success |
+| --- | --- | --- |
+| `POST /v1/payments` | authorize and hold | 201 authorized or declined, 202 unknown |
+| `GET /v1/payments/:id` | current state | 200 |
+| `POST /v1/payments/:id/void` | release the hold | 200, or 202 while unconfirmed |
+| `POST /v1/payments/:id/refunds` | refund an amount | 202 |
+| `GET /v1/refunds/:id` | refund state | 200 |
+| `GET /v1/batches/:date` | the merchant's captured count and total | 200 |
+
+```http
+POST /v1/payments
+Idempotency-Key: 6f1c9a52-8d0e-4c2b-a7b3-1e5d2f9c4a10
+
+{ "amount": 10000, "currency": "USD", "paymentMethodToken": "tok_abc", "merchantReference": "order-1001" }
+```
+
+```json
+{ "id": "pay_01", "status": "authorized", "amount": 10000, "currency": "USD", "holdExpiresAt": "2026-12-11T18:00:00Z" }
+```
+
+### Idempotency rules
+
+| Situation | Result |
+| --- | --- |
+| Same key, same body | the same payment, with its current status |
+| Same key, different body | 422 |
+| Two requests with one key at once | one creates, the other reads that payment |
+| Retry after a 503 | safe, nothing reached the processor |
+| Key retention | 7 days, a proposal |
+
+Stripe's own API differs: it replays the first saved response, including a 500, and may prune keys after at least 24 hours. Returning the current state is a choice made here so a retry can see an unknown payment get resolved.
+
+### Errors and webhooks
+
+Errors: 409 when the state forbids the action, 422 for a reused key with a different body or an oversized refund, 429 for rate limits and 503 when refused before anything was sent. A decline is a successful request with status `declined`.
+
+Webhooks report each state change. They are signed, delivered at least once and may arrive out of order, so merchants dedupe by event id and read the payment.
+
+## 5. Scale and SLA
+
+### Service targets (proposed)
+
+| Target | Value |
+| --- | --- |
+| Authorize API availability | 99.95% a month, excluding processor outages |
+| Time added by us, without the processor | 99% under 150ms |
+| Unknown payments resolved | 99% within 5 minutes while the processor answers |
+| Daily capture | finished within 4 hours of cut-off |
+| Holds that expire while eligible | none |
+| Acknowledged payments lost | none |
+| Unbalanced ledger transactions | none |
+
+### Capacity estimate
+
+All inputs are assumptions. The 10,000 per second is the peak. Sustaining it all day is the worst case for the batch.
+
+| Quantity | Assumption or result |
+| --- | --- |
+| Authorizations | 10,000 per second |
+| Processor response time | 500ms typical, so 5,000 calls in flight |
+| Processor slowdown to 5 seconds | 50,000 calls in flight |
+| Database commits for authorizations | 2 each, so 20,000 per second |
+| Shards | 64, so about 160 authorizations and 310 commits per second each |
+| Payments per day, worst case | 864 million |
+| Capture rate over 4 hours | 60,000 per second, **six times the live peak** |
+| Chunks of 10,000 | 86,400 a day, 6 per second |
+| Storage at 2KB per payment | about 1.7TB a day, before replicas |
+
+**Say this in the interview:** the batch is the larger throughput problem. Applying results in groups keeps commits cheap, but not row writes. At about eight rows per payment, claim included, it is roughly 480,000 rows per second, or 7,500 per shard, while live traffic continues. Load test that first.
+
+Sending 60,000 single captures a second would likely exceed what a processor allows. The design assumes it accepts captures in bulk. Agree the size and rate with it.
+
+### How each part scales
+
+| Part | How | Trigger for the next step |
+| --- | --- | --- |
+| Payment API | add stateless instances | connections or CPU near the limit |
+| PostgreSQL | shard by merchant, a synchronous standby per shard | a shard's write latency rises |
+| A very large merchant | split it across several shards by idempotency key | one merchant dominates a shard |
+| Kafka | more partitions and consumers | chunk or event lag grows |
+| Capture workers | add workers, up to the processor's limit | the run will miss its window |
+| Ledger history | partition by date, archive old partitions | indexes outgrow memory |
+
+Merchant balances are summed in the background, so large merchants never queue on one balance row.
+
+When the processor is slow, cap calls in flight and refuse the excess with 503 before sending. When it is failing, open a circuit breaker. Alert on the oldest unknown payment, batch progress and any reconciliation difference.
+
+## 6. Trade-offs and wrap up
+
+| Choice | Gain | Cost |
+| --- | --- | --- |
+| Commit intent before calling | no lost or invisible attempts | an extra write per payment |
+| Unknown as a real state | no guessing with money | merchants must handle 202 |
+| State machine in PostgreSQL with an outbox | few moving parts | retries and timers are our code; a workflow engine such as Temporal is the alternative |
+| Shard by merchant | one transaction per payment | uneven shards |
+| Daily capture | simple and cheap to rerun | money moves up to a day later |
+| Holds as ledger entries | full audit trail | more rows |
+
+**Wrap up:** every step can be repeated safely, the ledger explains the money, and reconciliation checks it against the processor.
+
+### Open questions
+
+- Is partial capture needed, and what releases the rest?
+- How are chargebacks and disputes recorded?
+- Is the fee returned on a refund?
+- Does the processor support duplicate-safe references, status lookup and bulk capture, and at what rate?
+- What is the daily cut-off, and in which time zone?
+
+## Sources
+
+- [Stripe: place a hold on a payment method](https://docs.stripe.com/payments/place-a-hold-on-a-payment-method)
+- [Stripe: idempotent requests](https://docs.stripe.com/api/idempotent_requests)
+- [Stripe: refunds](https://docs.stripe.com/refunds)
+- [PostgreSQL: synchronous replication](https://www.postgresql.org/docs/current/warm-standby.html#SYNCHRONOUS-REPLICATION)
+- [Apache Kafka: message delivery semantics](https://kafka.apache.org/documentation/#semantics)
+- [Temporal documentation](https://docs.temporal.io/)
