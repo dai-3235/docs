@@ -6,55 +6,71 @@ export const typingRacePlatformFlow: FlowDefinition = {
       "id": "client",
       "title": "Client",
       "subtitle": "Players and watchers",
-      "detail": "Shows each typed character at once and freezes itself for 1 second after a wrong one. Players send small batches of input. Watchers only receive.",
+      "detail": "Draws typing at once and applies the freeze itself. Players send small batches. Watchers only receive.",
       "kind": "human",
       "icon": "phone"
     },
     {
       "id": "gateway",
       "title": "Gateway",
-      "subtitle": "Sign-in and routing",
-      "detail": "Ends the encrypted connection, checks identity, limits request rates and sends each race to the instance that currently owns it.",
+      "subtitle": "Auth, limits, routing",
+      "detail": "Stateless. Ends the connection, checks identity, limits request rates and sends each race to its owner.",
       "kind": "gate",
       "icon": "shield"
     },
     {
       "id": "race",
-      "title": "Race service",
-      "subtitle": "One owner per race",
-      "detail": "Owns each race from the waiting room to the result: it matches players in, checks input, applies freezes, decides the winner and writes results.",
+      "title": "Race server",
+      "subtitle": "Owns races in memory",
+      "detail": "The single authority for each of its races: judges input, applies freezes, decides the winner. Also runs the matcher loop.",
       "kind": "core",
       "icon": "gauge"
     },
     {
-      "id": "log",
-      "title": "Event log",
-      "subtitle": "Replay after a crash",
-      "detail": "An append-only list of judged input per race, wrong characters included. Input is acknowledged only after it is here, so another instance can rebuild the race.",
+      "id": "queue",
+      "title": "Redis queue",
+      "subtitle": "Sorted set",
+      "detail": "One queue per language and skill bucket. A script takes 2 to 8 players atomically.",
+      "kind": "service",
+      "icon": "layers"
+    },
+    {
+      "id": "stream",
+      "title": "Redis Streams",
+      "subtitle": "Event log per race",
+      "detail": "Every judged input, appended before it is acknowledged, so another server can replay the race.",
       "kind": "store",
       "icon": "layers"
     },
     {
       "id": "db",
-      "title": "Database",
-      "subtitle": "Races and scores",
-      "detail": "The durable record: passages, open and running races, results, scores and which instance owns each race.",
+      "title": "PostgreSQL",
+      "subtitle": "Source of truth",
+      "detail": "Passages, races, results, scores and the owner lease. Transactions keep results strongly consistent.",
       "kind": "store",
       "icon": "database"
     },
     {
-      "id": "channel",
-      "title": "Live channel",
-      "subtitle": "Latest snapshot",
-      "detail": "A publish and subscribe channel carrying full race snapshots. Losing one is harmless because the next one replaces it. Results never depend on it.",
+      "id": "board",
+      "title": "Redis leaderboard",
+      "subtitle": "Sorted set",
+      "detail": "Total points per player for each language. Rebuilt from PostgreSQL if lost.",
+      "kind": "store",
+      "icon": "table"
+    },
+    {
+      "id": "pubsub",
+      "title": "Redis Pub/Sub",
+      "subtitle": "Live snapshots",
+      "detail": "Carries complete snapshots of watched races. Delivery is at most once, so results never depend on it.",
       "kind": "service",
       "icon": "radio"
     },
     {
       "id": "watch",
-      "title": "Spectator service",
-      "subtitle": "Fan-out to watchers",
-      "detail": "Subscribes once per watched race and copies each snapshot to its watchers. It never writes race state, so watchers cannot slow racers.",
+      "title": "Spectator server",
+      "subtitle": "Fan-out",
+      "detail": "Subscribes once per watched race and streams snapshots to watchers. It cannot slow the racers.",
       "kind": "service",
       "icon": "send"
     }
@@ -63,12 +79,14 @@ export const typingRacePlatformFlow: FlowDefinition = {
     {
       "from": "client",
       "to": "gateway",
-      "label": "play, watch"
+      "via": [
+        "r",
+        "l"
+      ]
     },
     {
       "from": "gateway",
       "to": "race",
-      "label": "input",
       "via": [
         "r",
         "l"
@@ -76,8 +94,15 @@ export const typingRacePlatformFlow: FlowDefinition = {
     },
     {
       "from": "race",
-      "to": "log",
-      "label": "append",
+      "to": "queue",
+      "via": [
+        "r",
+        "l"
+      ]
+    },
+    {
+      "from": "race",
+      "to": "stream",
       "via": [
         "r",
         "l"
@@ -86,7 +111,6 @@ export const typingRacePlatformFlow: FlowDefinition = {
     {
       "from": "race",
       "to": "db",
-      "label": "results",
       "via": [
         "r",
         "l"
@@ -94,21 +118,28 @@ export const typingRacePlatformFlow: FlowDefinition = {
     },
     {
       "from": "race",
-      "to": "channel",
-      "label": "publish",
+      "to": "board",
       "via": [
         "r",
         "l"
       ]
     },
     {
-      "from": "channel",
+      "from": "race",
+      "to": "pubsub",
+      "via": [
+        "r",
+        "l"
+      ]
+    },
+    {
+      "from": "pubsub",
       "to": "watch",
-      "label": "snapshot",
       "via": [
         "b",
         "tb"
-      ]
+      ],
+      "label": "snapshot"
     },
     {
       "from": "gateway",
@@ -123,31 +154,39 @@ export const typingRacePlatformFlow: FlowDefinition = {
   "wide": {
     "client": {
       "x": 0,
-      "y": 150
+      "y": 190
     },
     "gateway": {
-      "x": 280,
-      "y": 150
+      "x": 235,
+      "y": 190
     },
     "race": {
-      "x": 570,
-      "y": 70
+      "x": 470,
+      "y": 190
     },
-    "log": {
-      "x": 880,
+    "queue": {
+      "x": 755,
       "y": 0
     },
-    "db": {
-      "x": 880,
-      "y": 110
+    "stream": {
+      "x": 755,
+      "y": 95
     },
-    "channel": {
-      "x": 880,
-      "y": 260
+    "db": {
+      "x": 755,
+      "y": 190
+    },
+    "board": {
+      "x": 755,
+      "y": 285
+    },
+    "pubsub": {
+      "x": 755,
+      "y": 390
     },
     "watch": {
-      "x": 570,
-      "y": 260
+      "x": 470,
+      "y": 390
     }
   },
   "tall": {
@@ -163,172 +202,323 @@ export const typingRacePlatformFlow: FlowDefinition = {
       "x": 0,
       "y": 216
     },
-    "log": {
+    "queue": {
       "x": 0,
       "y": 324
     },
-    "db": {
+    "stream": {
       "x": 0,
       "y": 432
     },
-    "channel": {
+    "db": {
       "x": 0,
       "y": 540
     },
-    "watch": {
+    "board": {
       "x": 0,
       "y": 648
+    },
+    "pubsub": {
+      "x": 0,
+      "y": 756
+    },
+    "watch": {
+      "x": 0,
+      "y": 864
     }
   }
 };
 
-export const typingRaceLifecycleFlow: FlowDefinition = {
+export const typingRaceJourneyFlow: FlowDefinition = {
   "nodes": [
     {
-      "id": "waiting",
-      "title": "Waiting",
-      "subtitle": "Matchmaking",
-      "detail": "A race for one language and skill bucket is open. Players are matched in until 8 seats are filled or the fill deadline passes with at least 2. The passage is not sent yet.",
+      "id": "pick",
+      "title": "Pick language",
+      "subtitle": "Join the queue",
+      "detail": "PUT /matches/current adds the player to the Redis queue for the language and skill bucket.",
       "kind": "human",
-      "icon": "chat"
+      "icon": "phone"
     },
     {
-      "id": "countdown",
+      "id": "match",
+      "title": "Match",
+      "subtitle": "2 to 8 players",
+      "detail": "A matcher takes players from the queue, creates the race in PostgreSQL and becomes its owner. Players poll and receive a socket ticket.",
+      "kind": "service",
+      "icon": "route"
+    },
+    {
+      "id": "count",
       "title": "Countdown",
-      "subtitle": "Start time fixed",
-      "detail": "The owner stores a start time a few seconds ahead, closes joining and sends the passage. Every client counts down to the same server time.",
-      "kind": "core",
+      "subtitle": "Passage and start",
+      "detail": "Clients connect, exchange clock pings, receive the passage and count down to the same server time.",
+      "kind": "service",
       "icon": "radio"
     },
     {
-      "id": "running",
-      "title": "Running",
-      "subtitle": "Input accepted",
-      "detail": "Input is judged from the start time until the time limit. Progress, errors and freezes are pushed to players and watchers.",
+      "id": "race",
+      "title": "Race",
+      "subtitle": "Type and freeze",
+      "detail": "Input is judged by the owner. Wrong characters freeze the player. Everyone sees progress and errors.",
       "kind": "core",
       "icon": "gauge"
     },
     {
-      "id": "finalizing",
-      "title": "Finalizing",
-      "subtitle": "Late input settles",
-      "detail": "After the last finisher or the time limit, the owner waits for the largest latency credit to pass, so a slower network cannot lose a place it earned.",
+      "id": "finish",
+      "title": "Finish",
+      "subtitle": "Fair winner",
+      "detail": "The earliest credited time wins, and is final once the latency window has passed.",
       "kind": "gate",
-      "icon": "shield"
+      "icon": "approve"
     },
     {
-      "id": "finished",
-      "title": "Finished",
-      "subtitle": "Results committed",
-      "detail": "Ranks, speed, accuracy and points are written once, in one transaction, together with scores. After this nothing changes.",
+      "id": "result",
+      "title": "Results",
+      "subtitle": "Commit and rank",
+      "detail": "One transaction writes ranks and points. The Redis leaderboard is then set to the new totals.",
       "kind": "store",
       "icon": "database"
-    },
-    {
-      "id": "cancelled",
-      "title": "Cancelled",
-      "subtitle": "No result counted",
-      "detail": "Fewer than 2 players at the start, everyone left, or the race could not be recovered. Nothing is counted.",
-      "kind": "risk",
-      "icon": "approve"
     }
   ],
   "edges": [
     {
-      "from": "waiting",
-      "to": "countdown",
-      "label": "enough",
+      "from": "pick",
+      "to": "match",
       "via": [
         "r",
         "l"
       ]
     },
     {
-      "from": "countdown",
-      "to": "running",
-      "label": "start time",
+      "from": "match",
+      "to": "count",
       "via": [
         "r",
         "l"
       ]
     },
     {
-      "from": "running",
-      "to": "finalizing",
-      "label": "done",
+      "from": "count",
+      "to": "race",
       "via": [
         "b",
         "t"
       ]
     },
     {
-      "from": "finalizing",
-      "to": "finished",
-      "label": "commit",
+      "from": "race",
+      "to": "finish",
       "via": [
         "sl",
         "rt"
       ]
     },
     {
-      "from": "waiting",
-      "to": "cancelled",
-      "label": "too few",
+      "from": "finish",
+      "to": "result",
       "via": [
-        "b",
-        "t"
-      ],
-      "dashed": true
+        "sl",
+        "rt"
+      ]
     }
   ],
   "wide": {
-    "waiting": {
+    "pick": {
       "x": 0,
       "y": 0
     },
-    "countdown": {
+    "match": {
       "x": 290,
       "y": 0
     },
-    "running": {
+    "count": {
       "x": 580,
       "y": 0
     },
-    "finalizing": {
+    "race": {
       "x": 580,
       "y": 150
     },
-    "finished": {
+    "finish": {
       "x": 290,
       "y": 150
     },
-    "cancelled": {
+    "result": {
       "x": 0,
       "y": 150
     }
   },
   "tall": {
-    "waiting": {
+    "pick": {
       "x": 0,
       "y": 0
     },
-    "countdown": {
+    "match": {
       "x": 0,
       "y": 108
     },
-    "running": {
+    "count": {
       "x": 0,
       "y": 216
     },
-    "finalizing": {
+    "race": {
       "x": 0,
       "y": 324
     },
-    "finished": {
+    "finish": {
       "x": 0,
       "y": 432
     },
-    "cancelled": {
+    "result": {
+      "x": 0,
+      "y": 540
+    }
+  }
+};
+
+export const typingRaceInputFlow: FlowDefinition = {
+  "nodes": [
+    {
+      "id": "type",
+      "title": "Type",
+      "subtitle": "Shown at once",
+      "detail": "The client compares with the passage. Right moves forward; wrong freezes for 1 second.",
+      "kind": "human",
+      "icon": "phone"
+    },
+    {
+      "id": "batch",
+      "title": "Send batch",
+      "subtitle": "Every 50ms",
+      "detail": "Sequence number, position, text and time since the start. A wrong or last character is sent at once.",
+      "kind": "service",
+      "icon": "send"
+    },
+    {
+      "id": "check",
+      "title": "Judge",
+      "subtitle": "Owner, in memory",
+      "detail": "Drops duplicates, refuses gaps, checks the passage, ignores input typed while frozen and bounds the time.",
+      "kind": "gate",
+      "icon": "shield"
+    },
+    {
+      "id": "append",
+      "title": "Append",
+      "subtitle": "Redis Streams",
+      "detail": "A Lua script checks the owner epoch and adds the entry to the race stream.",
+      "kind": "store",
+      "icon": "layers"
+    },
+    {
+      "id": "ack",
+      "title": "Acknowledge",
+      "subtitle": "To the typist",
+      "detail": "Last sequence applied, confirmed position and any freeze time left.",
+      "kind": "core",
+      "icon": "approve"
+    },
+    {
+      "id": "snap",
+      "title": "Snapshot",
+      "subtitle": "To everyone",
+      "detail": "Every player's position, errors and freeze, sent to racers directly and to watchers through Pub/Sub.",
+      "kind": "service",
+      "icon": "radio"
+    }
+  ],
+  "edges": [
+    {
+      "from": "type",
+      "to": "batch",
+      "via": [
+        "r",
+        "l"
+      ]
+    },
+    {
+      "from": "batch",
+      "to": "check",
+      "via": [
+        "r",
+        "l"
+      ]
+    },
+    {
+      "from": "check",
+      "to": "append",
+      "via": [
+        "b",
+        "t"
+      ],
+      "label": "accepted"
+    },
+    {
+      "from": "append",
+      "to": "ack",
+      "via": [
+        "sl",
+        "rt"
+      ]
+    },
+    {
+      "from": "append",
+      "to": "snap",
+      "via": [
+        "b",
+        "t"
+      ],
+      "label": "next tick"
+    }
+  ],
+  "wide": {
+    "type": {
+      "x": 0,
+      "y": 0
+    },
+    "batch": {
+      "x": 290,
+      "y": 0
+    },
+    "check": {
+      "x": 580,
+      "y": 0
+    },
+    "append": {
+      "x": 580,
+      "y": 140
+    },
+    "ack": {
+      "x": 290,
+      "y": 140
+    },
+    "snap": {
+      "x": 580,
+      "y": 280
+    }
+  },
+  "tall": {
+    "type": {
+      "x": 0,
+      "y": 0
+    },
+    "batch": {
+      "x": 0,
+      "y": 108
+    },
+    "check": {
+      "x": 0,
+      "y": 216
+    },
+    "append": {
+      "x": 0,
+      "y": 324
+    },
+    "ack": {
+      "x": 0,
+      "y": 432
+    },
+    "snap": {
       "x": 0,
       "y": 540
     }
@@ -339,9 +529,9 @@ export const typingRacePlayerFlow: FlowDefinition = {
   "nodes": [
     {
       "id": "waiting",
-      "title": "Waiting",
-      "subtitle": "Matched into a room",
-      "detail": "The player picked a language and holds a seat in an open race.",
+      "title": "Queued",
+      "subtitle": "Waiting for a match",
+      "detail": "The player is in a Redis queue.",
       "kind": "human",
       "icon": "chat"
     },
@@ -349,7 +539,7 @@ export const typingRacePlayerFlow: FlowDefinition = {
       "id": "countdown",
       "title": "Countdown",
       "subtitle": "Passage received",
-      "detail": "The player has the passage and the shared start time. Typing is not accepted yet.",
+      "detail": "The player has the passage and start time. Typing is not accepted yet.",
       "kind": "service",
       "icon": "radio"
     },
@@ -365,7 +555,7 @@ export const typingRacePlayerFlow: FlowDefinition = {
       "id": "frozen",
       "title": "Frozen",
       "subtitle": "1 second",
-      "detail": "Entered on a wrong character. Keys do nothing. After 1 second on the client's clock the player is racing again, with no message needed.",
+      "detail": "Entered on a wrong character. Keys do nothing. The client ends the freeze on its own clock.",
       "kind": "risk",
       "icon": "shield"
     },
@@ -373,7 +563,7 @@ export const typingRacePlayerFlow: FlowDefinition = {
       "id": "finished",
       "title": "Finished",
       "subtitle": "Rank decided",
-      "detail": "The last character was typed. The rank is provisional until the latency window has passed.",
+      "detail": "The last character was typed. The rank is provisional until the latency window passes.",
       "kind": "gate",
       "icon": "approve"
     },
@@ -393,7 +583,8 @@ export const typingRacePlayerFlow: FlowDefinition = {
       "via": [
         "r",
         "l"
-      ]
+      ],
+      "label": "matched"
     },
     {
       "from": "countdown",
@@ -501,186 +692,37 @@ export const typingRacePlayerFlow: FlowDefinition = {
   }
 };
 
-export const typingRaceInputFlow: FlowDefinition = {
-  "nodes": [
-    {
-      "id": "type",
-      "title": "Type",
-      "subtitle": "Shown at once",
-      "detail": "The client compares the character with the passage. A correct one advances at once. A wrong one freezes typing for 1 second.",
-      "kind": "human",
-      "icon": "phone"
-    },
-    {
-      "id": "batch",
-      "title": "Send batch",
-      "subtitle": "Numbered, small",
-      "detail": "Input is grouped over a very short window and sent with a sequence number, position, committed text and time since the start. A wrong or final character is sent at once.",
-      "kind": "service",
-      "icon": "send"
-    },
-    {
-      "id": "check",
-      "title": "Check",
-      "subtitle": "Server decides",
-      "detail": "The owner drops duplicates, refuses gaps, compares with the passage, ignores input typed while frozen and refuses impossible times.",
-      "kind": "gate",
-      "icon": "shield"
-    },
-    {
-      "id": "append",
-      "title": "Append",
-      "subtitle": "Make it durable",
-      "detail": "Each judged batch, wrong characters included, is appended to the event log with its times, the credit applied and the owner epoch.",
-      "kind": "store",
-      "icon": "layers"
-    },
-    {
-      "id": "ack",
-      "title": "Acknowledge",
-      "subtitle": "Confirm up to here",
-      "detail": "One cumulative reply: the last sequence applied, the confirmed position and any freeze time left. The client rolls back anything refused.",
-      "kind": "core",
-      "icon": "approve"
-    },
-    {
-      "id": "snap",
-      "title": "Broadcast",
-      "subtitle": "Everyone catches up",
-      "detail": "On a steady tick, and straight after an error, the owner publishes every player's position, errors and freeze.",
-      "kind": "service",
-      "icon": "radio"
-    }
-  ],
-  "edges": [
-    {
-      "from": "type",
-      "to": "batch",
-      "via": [
-        "r",
-        "l"
-      ]
-    },
-    {
-      "from": "batch",
-      "to": "check",
-      "via": [
-        "r",
-        "l"
-      ]
-    },
-    {
-      "from": "check",
-      "to": "append",
-      "label": "accepted",
-      "via": [
-        "b",
-        "t"
-      ]
-    },
-    {
-      "from": "append",
-      "to": "ack",
-      "via": [
-        "sl",
-        "rt"
-      ]
-    },
-    {
-      "from": "append",
-      "to": "snap",
-      "label": "next tick",
-      "via": [
-        "b",
-        "t"
-      ]
-    }
-  ],
-  "wide": {
-    "type": {
-      "x": 0,
-      "y": 0
-    },
-    "batch": {
-      "x": 290,
-      "y": 0
-    },
-    "check": {
-      "x": 580,
-      "y": 0
-    },
-    "append": {
-      "x": 580,
-      "y": 140
-    },
-    "ack": {
-      "x": 290,
-      "y": 140
-    },
-    "snap": {
-      "x": 580,
-      "y": 280
-    }
-  },
-  "tall": {
-    "type": {
-      "x": 0,
-      "y": 0
-    },
-    "batch": {
-      "x": 0,
-      "y": 108
-    },
-    "check": {
-      "x": 0,
-      "y": 216
-    },
-    "append": {
-      "x": 0,
-      "y": 324
-    },
-    "ack": {
-      "x": 0,
-      "y": 432
-    },
-    "snap": {
-      "x": 0,
-      "y": 540
-    }
-  }
-};
-
 export const typingRaceRecoveryFlow: FlowDefinition = {
   "nodes": [
     {
       "id": "lost",
       "title": "Owner stops",
-      "subtitle": "Crash or cut off",
-      "detail": "The instance that owns the race stops renewing its lease. Players see the connection drop and keep their unconfirmed input.",
+      "subtitle": "Lease not renewed",
+      "detail": "The owning server crashes or is cut off. Clients keep their unconfirmed input.",
       "kind": "risk",
       "icon": "radio"
     },
     {
       "id": "claim",
       "title": "Claim",
-      "subtitle": "Epoch goes up",
-      "detail": "After the lease expires, another instance takes the race with a conditional database update that raises the owner epoch.",
+      "subtitle": "PostgreSQL, epoch + 1",
+      "detail": "After the lease expires, another server takes the race with a conditional update.",
       "kind": "gate",
-      "icon": "shield"
+      "icon": "database"
     },
     {
       "id": "seal",
       "title": "Seal",
-      "subtitle": "Log takes new epoch",
-      "detail": "Before reading anything, the new owner records its epoch in the log. The old owner can no longer append, so the replay misses nothing.",
+      "subtitle": "Redis takes epoch",
+      "detail": "The new owner writes its epoch to Redis before reading, so the old owner can no longer append.",
       "kind": "gate",
       "icon": "layers"
     },
     {
       "id": "replay",
       "title": "Replay",
-      "subtitle": "Rebuild memory",
-      "detail": "It reads the race row and replays the event log in race sequence order, using the recorded credit. Positions, errors and freezes come back the same.",
+      "subtitle": "Read the stream",
+      "detail": "Replaying the race stream restores positions, errors, freezes and credited times.",
       "kind": "core",
       "icon": "refresh"
     },
@@ -688,7 +730,7 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "id": "resume",
       "title": "Reconnect",
       "subtitle": "Resend the rest",
-      "detail": "Clients reconnect, are measured for round-trip time again, learn the last applied sequence number and resend everything after it. Duplicates are ignored.",
+      "detail": "Clients reconnect, are timed again and resend everything after the last sequence number.",
       "kind": "service",
       "icon": "send"
     },
@@ -696,7 +738,7 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
       "id": "fence",
       "title": "Fence",
       "subtitle": "Old owner refused",
-      "detail": "If the old instance wakes up at any point after the seal, its log appends and result writes carry the old epoch and are rejected.",
+      "detail": "A returning old owner carries an old epoch, so Redis and PostgreSQL both reject it.",
       "kind": "risk",
       "icon": "approve"
     }
@@ -705,11 +747,11 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
     {
       "from": "lost",
       "to": "claim",
-      "label": "lease ends",
       "via": [
         "r",
         "l"
-      ]
+      ],
+      "label": "expired"
     },
     {
       "from": "claim",
@@ -738,11 +780,11 @@ export const typingRaceRecoveryFlow: FlowDefinition = {
     {
       "from": "resume",
       "to": "fence",
-      "label": "meanwhile",
       "via": [
         "sl",
         "rt"
       ],
+      "label": "meanwhile",
       "dashed": true
     }
   ],
