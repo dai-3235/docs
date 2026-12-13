@@ -30,17 +30,20 @@ I'd use the multiplier for every autobid campaign and throttling only for manual
 
 ```mermaid
 flowchart LR
-  AS["Ad servers<br/>auction with multiplier"] -- "impressions and clicks" --> EF["Online event filter"]
-  EF --> SC["Spend counter<br/>streaming, per campaign, seconds behind"]
-  SC --> PC["Pacing controller<br/>every 10 s"]
+  AS["Ad servers<br/>auction with multiplier"] -- "impressions and clicks" --> EF["Ingestion service<br/>online filter"]
+  AS -- "B: committed spend" --> R
+  EF --> K["Kafka"] --> FL["Flink"]
+  FL -- "5: confirmed spend,<br/>per campaign" --> R["Redis"]
+  R --> PC["Pacing controller<br/>every 10 s"]
   FC["Traffic forecast<br/>per campaign, per hour"] --> PC
-  PC -- "multipliers, pushed" --> AS
+  PC -- "multipliers" --> R
+  R -- "B: reloaded every few seconds" --> AS
 ```
 
 1. **Target curve.** From a forecast of the campaign's eligible traffic through the day, the controller knows what share of the budget should be spent by now.
 2. **Error.** Target spend so far minus actual spend so far.
 3. **Update.** Every 10 seconds (assumption), nudge the multiplier: up when behind, down when ahead, in proportion to the error and its running sum.
-4. **Push.** New multipliers go to every ad server on a versioned subscription, the same way the [event filter's](../../ad-event-filter/feedback-and-lists/) lists and flags do, and are read from memory in the auction.
+4. **Publish.** New multipliers are written to Redis, one hash per data centre; every ad server reloads it every few seconds into memory, and the auction reads them from there. The letters and numbers in the diagram are the steps of the [high level design](../overview/#1-high-level-design). The controller is a small service of its own, not drawn there; it holds no state Redis does not, so it can restart anywhere.
 
 ### Where the loop breaks
 
@@ -55,8 +58,8 @@ At the moment a campaign's last dollar is spent, hundreds of ad servers have alr
 
 So the ad server counts spend twice:
 
-- **Committed**, at serve time: the winning price is added to a local counter per campaign the moment the auction is won, and shipped to the spend counter every second.
-- **Confirmed**, from events: when the impression or click passes the event filter. Committed spend whose event never comes, an ad that never rendered, expires after a few minutes.
+- **Committed**, at serve time: the winning price is added to a local counter per campaign the moment the auction is won, and added to the campaign's committed spend in Redis every second (step B).
+- **Confirmed**, from events: when the impression or click passes the event filter, and Flink adds its price to the campaign's spend in Redis (step 5). Committed spend whose event never comes, an ad that never rendered, expires after a few minutes.
 
 Pacing steers on committed spend, which is seconds fresher. As the remaining budget approaches what is still in flight, the controller cuts the multiplier steeply, so the last stretch of the budget is approached slowly rather than overrun. What overspend still happens stays inside the tolerance in section 1, and the platform absorbs it.
 

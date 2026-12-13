@@ -7,6 +7,9 @@ sidebar:
   order: 1
 ---
 
+import Workflow from '../../../components/workflow/Workflow';
+import { adsPlatformFlow } from '../../../data/workflows';
+
 An advertiser pays for every impression and click, and some of those come from bots, click farms, data centres and scripted accounts. If those events reach billing, the advertiser pays for nothing and stops trusting the numbers. This series designs the system that keeps them out, while ad requests peak at 600,000 a second, with about as many events.
 
 It is a design with labelled targets and assumptions, not a report on a running system. Each page can be walked through on its own in about 45 minutes:
@@ -31,8 +34,8 @@ The filter exists so that billing and reporting count only events a person plaus
 | --- | --- | --- |
 | Event collectors | A verdict on each event in the batch they send | Milliseconds, in the call |
 | Ad server | Whether to serve this request at all, and which candidate campaigns this user has reached the cap for | Microseconds in process, plus one call for caps |
-| Billing and reporting | The final billable set: invalid traffic removed and frequency caps applied exactly | Daily for spend; monthly for the invoice, with later findings as credits |
-| Advertisers and auditors | Invalid traffic totals, and how each kind was detected | With the campaign report |
+| Billing | The final billable set: invalid traffic removed and frequency caps applied exactly, in the PostgreSQL ledger | Daily for spend; monthly for the invoice, with later findings as credits |
+| Advertisers and auditors | Delivery and invalid traffic totals, and how each kind was detected, through the query service | Provisional within minutes, final the next morning |
 | Integrity analysts | Rule and list changes that go live without a deploy, and the counts behind a decision | Minutes |
 
 ## 2. Requirements
@@ -64,34 +67,61 @@ The 600K figure is ad requests per second at peak, with events at about the same
 
 ### Out of scope
 
-Machine-learned models in detail, account-level spam enforcement, refunds to advertisers, and the dashboards analysts use.
+Machine-learned models in detail, account-level spam enforcement, refunds to advertisers, and the dashboard front end.
 
-## 3. The system in one picture
+## 3. High level design
 
-```mermaid
-flowchart LR
-  RQ["Ad request"] --> PB["Pre-bid filter<br/>in the ad server process"]
-  PB -- "checkCaps" --> CS["Counting service<br/>in memory"]
-  PB -- "ad served" --> EC["Event collectors"]
-  EC -- "filterEvents" --> ON["Online filter<br/>Finatra, in memory"]
-  ON -- "short windows and caps,<br/>routed by key" --> CS
-  ON -- "verdicts" --> EC
-  EC --> ES["Stored events<br/>Kafka, then the event store"]
-  ES --> ST["Post filter, streaming<br/>minutes behind"]
-  ES --> BA["Post filter, batch<br/>finalises daily spend"]
-  BA --> BI["Billing and reporting"]
-  ST --> FB["Feedback: flags and capped pairs"]
-  BA --> FB
-  LS["List service<br/>data centre IPs, bots, blocklists"] --> FB
-  FB -. "within a minute,<br/>off the verdict path" .-> PB
-  FB -.-> ON
-  FB -.-> CS
-```
+<Workflow client:visible flow={adsPlatformFlow} title="High level design: ads platform" height={600} />
+
+Press Play to walk the arrows in order, or select a box to read what it does. Numbers 1 to 16 are the design's main flow. Letters A to D are the ad request path and the counting call inside the online filter. They are drawn in the same picture because the pre-bid filter and the counting state are shared with ad serving ([Ads system](../../ads-system/overview/)).
+
+### The flow, step by step
+
+| Step | From → to | What moves | Detail |
+| --- | --- | --- | --- |
+| 1 | Client → LB / Gateway | Ad requests, then impression and click events | One entry point, routed by path to separate pools |
+| A | Gateway → Ad Server | The ad request | Pre-bid filter in process, then targeting, ranking, auction, pacing |
+| B | Ad Server ↔ Redis | `checkCaps`, committed spend | One read per request, 5 ms timeout, fails open ([online filter](../online-filter/)) |
+| C | Ad Server → ML Service | About 200 candidates to score | One batched call per request ([ranking](../../ads-system/ranking/)) |
+| 2 | Gateway → Ingestion Service | Event batches, about 600K events a second | Two Finatra tiers: the collectors, and the online filter they call with `filterEvents` |
+| D | Ingestion Service ↔ Redis | Short-window increments, cap checks | One pipelined round trip per Redis node, 5 ms timeout, partial verdicts on a miss |
+| 3 | Ingestion Service → Kafka | Labelled events, keyed by user | Written after the verdict; Kafka is never on the verdict path |
+| 4 | Kafka → Flink | Labelled events, seconds behind | The streaming post filter ([post filter](../post-filter/)) |
+| 5 | Flink ↔ Redis | Capped pairs, campaign spend, long-window counts out; campaign settings in | What the fast paths and pacing act on, seconds after it happens |
+| 6 | Flink → ML Service | Real-time features | Training labels come from final verdicts in S3, not from here |
+| 7 | Flink → OLAP | Provisional per-minute aggregates | Delivery visible to advertisers within minutes |
+| 8 | Kafka → S3 | Every labelled event | Columnar files by receive hour, never rewritten |
+| 9 | S3 → Spark Jobs | Finished hours | Hourly provisional pass, final daily pass |
+| 10 | Spark Jobs → OLAP | Final aggregates | Replace the provisional rows for the same campaign and hour |
+| 11 | Spark Jobs → PostgreSQL | Final daily spend, disclosures, credits | The billing ledger, final by 06:00 the next day (target) |
+| 12 | PostgreSQL → Redis | Caps, budgets, campaign status | From PostgreSQL's change stream, within seconds |
+| 13 | Advertiser → LB / Gateway | Campaign changes and report requests | A separate route and pool from ad serving and events |
+| 14 | Gateway → Query Service | Authenticated advertiser calls | |
+| 15 | Query Service → PostgreSQL | Campaign management, invoices and credits | |
+| 16 | Query Service → OLAP | Reports | Pre-aggregated tables, p95 under 2 s (target) |
+
+Three flows are left out of the picture to keep it readable: the ad server's auction log goes to Kafka beside the events; rules, lists and flags come back to the ad server and the ingestion service on compacted Kafka topics ([feedback and lists](../feedback-and-lists/)); and the ad server builds its in-memory ad index from PostgreSQL's change stream.
+
+### Why each component is there
+
+| Component | Holds or does | Why this one | What it gives up |
+| --- | --- | --- | --- |
+| LB / Gateway | TLS, auth, routing by path | One edge to operate | Separate pools per route, or a reporting spike can starve event intake |
+| Ad Server | Pre-bid filter, targeting, ranking, auction, pacing | Everything that must answer in 100 ms in one process, reading memory | Every pod holds the ad index, lists and flags |
+| Ingestion Service | Collectors, and the online filter behind them | A verdict in the call, with no Kafka lag on the decision | A slow Redis node costs partial verdicts, so the timeout must be hard |
+| Redis | Counting service: short windows, frequency caps, spend, capped pairs | A boring, well-understood store with cluster routing, replicas and atomic Lua scripts; no counting service of our own to build | About twice the CPU of a purpose-built in-memory service, and a network hop. The purpose-built service is the next step when Redis p99 or CPU is the limit ([tuning one pod](../one-pod/)) |
+| Kafka | The durable log between the fast and slow halves | Replay, many independent readers | One more cluster; at least once delivery, so readers deduplicate |
+| Flink | Streaming post filter, spend counter | Event-time windows, keyed state and checkpoints built in | Checkpoint tuning and state size to manage |
+| S3 | The event store | Cheap, durable, scanned by hour | Minutes before a file is readable |
+| Spark Jobs | Batch post filter, the billing truth | Exact answers over whole days, rerunnable | Hours of delay, by design |
+| OLAP | Pre-aggregated reports | Fast group-bys for dashboards, off the billing tables | Needs replace-by-partition so final rows overwrite provisional ones |
+| PostgreSQL | Campaigns and the billing ledger | Transactions for money and configuration | Not for event-rate writes; nothing on the event path writes to it |
+| ML Service | Ranking models and features | Accelerators and model releases in one place | Its own capacity tier on the ad request path, with a fallback to the light ranker |
 
 Three ideas carry the design:
 
 1. **Three filters, in time order.** The pre-bid filter runs on the ad request, before an ad is chosen, so an invalid request never becomes an event. The [online filter](../online-filter/) judges every event before it reaches the queue. The [post filter](../post-filter/) judges every stored event again, with hindsight, and is the only one billing relies on.
-2. **The fast paths touch nothing but memory and one routed call.** The pre-bid filter and the online filter hold lists, flags and rules in process. Frequency caps are the one thing kept elsewhere, in the counting service, because they are state per user. Kafka, the event store and the list sources all sit behind them.
+2. **The fast paths touch nothing but memory and one Redis round trip.** The pre-bid filter and the online filter hold lists, flags and rules in process. Counts and frequency caps are the one thing kept elsewhere, in Redis, because they are state per user. Kafka, S3 and the list sources all sit behind them.
 3. **A loop, not a wall.** Whatever the post filter learns, a key over a 24-hour threshold, a capped user and campaign pair, a new data centre range, comes back as data within a minute. The next request from that source is refused before an ad is spent on it.
 
 ## 4. The three filters side by side
@@ -116,8 +146,10 @@ The split is also what the MRC rules expect: general invalid traffic removed bef
 | Labelled event | signed event id, serve time, receive time, user, IP, device, ad, campaign, verdict, rule id, rule and list versions | The collector, after the online verdict |
 | Rule set | Versioned rule text and compiled form, on a compacted topic, held whole in every online pod | The rules API |
 | Reference lists | Versioned lists on a compacted topic, held whole in every ad server and online pod | The list service |
-| Flags and capped pairs | Compacted topics; flags held by every ad server and online pod, capped pairs by the user's counting owner | The post filter |
-| Final verdicts | One row per event in the event store | The post filter's batch pass |
+| Flags | A compacted topic, held by every ad server and online pod | The post filter |
+| Capped pairs | The user's cap hash in Redis | Flink (step 5) |
+| Final verdicts | One row per event in S3 | The post filter's batch pass |
+| Counts and caps | Redis, keyed so each user's state sits in one slot | The online filter, and Flink for capped pairs and spend |
 
 There are two clocks, and neither is the client's, which an attacker controls. Serve time, signed into the impression id by the ad server, places an event in its windows and its day. Receive time, set by the collector, says how late it arrived. [Late events and dedupe](../late-events/) explains both.
 
@@ -126,11 +158,11 @@ There are two clocks, and neither is the client's, which an attacker controls. S
 | Operation | Caller to callee | Deadline (target) | Safe to repeat |
 | --- | --- | --- | --- |
 | `PrebidFilter.check` | Ad server, in process | Microseconds | Yes |
-| `checkCaps` | Ad server to counting service | 5 ms, fails open | Yes; read-only |
+| `checkCaps` | Ad server to Redis, one script call | 5 ms, fails open | Yes; read-only |
 | `filterEvents` | Collector to online filter | 40 ms p99 | Yes; the post filter counts distinct events |
-| `countAndCheck` | Online filter to counting service | 5 ms | No; never retried |
+| `countAndCheck` | Ingestion service to Redis, one script call per key | 5 ms | No; never retried |
 | Rules and list admin | Analysts, over HTTP | Seconds | Yes, by version |
-| Invalid traffic reports and verdict lookups | Advertisers and support, over HTTP | Seconds | Yes |
+| Reports and verdict lookups | Advertisers and support, through the query service | Seconds | Yes |
 
 [API design](../api-design/) has the full contracts, the topic schemas and the retry rules.
 
@@ -140,18 +172,16 @@ Published systems that count at scale. The "What it does" column uses only what 
 
 | System | What it does | What it confirms | What it changes |
 | --- | --- | --- | --- |
-| Netflix's distributed counter abstraction (2024) | A best-effort counter on EVCache, fast and cheap but unsafe to retry, and an eventually consistent counter that logs every increment as an event keyed by event time and id, rolled up a few seconds behind. For durable counts it weighs and rejects in-memory counting per instance (lost on restart) and Kafka partitioned by key (delays, and no audit or recount once pre-aggregated) | A fast tier and a durable tier that trade accuracy for speed, as the online and post filters do | The online filter's counting is the in-memory design Netflix rejects for durable counts. It can be, because the post filter recounts from stored events, which is Netflix's own answer |
-| Uber's ad event processing (2021) | One-minute windows on Flink and Kafka with exactly-once semantics, because double-counted clicks overcharge advertisers. Each aggregate carries a unique id that downstream stores deduplicate on | Billing counts must not double | The post filter's batch pass gets exactness from distinct event ids over stored data, without a streaming exactly-once setup |
-| Cloudflare's rate limiting (2017) | Counts inside each data centre, never centrally, with a two-counter sliding-window estimate that was wrong on 0.003% of 400 million requests in their analysis | Count near the traffic; keep decisions in local memory | The online counting service could keep two counters per key instead of 70 buckets when memory becomes the limit |
-| Envoy's rate limit service (open source) | Counters in Redis on the request path, an optional local cache of keys already over the limit, and failing open on a missed deadline | Fail open online; remember locally which keys are already over | A shared Redis store is the simpler design at moderate rates. A routed in-memory counting service is only worth it where Redis round trips and hot shards become the limit |
+| Netflix's distributed counter abstraction (2024) | A best-effort counter on EVCache, fast and cheap but unsafe to retry, and an eventually consistent counter that logs every increment as an event keyed by event time and id, rolled up a few seconds behind. For durable counts it weighs and rejects in-memory counting per instance (lost on restart) and Kafka partitioned by key (delays, and no audit or recount once pre-aggregated) | A fast tier and a durable tier that trade accuracy for speed, as the online and post filters do | The online filter's counting is Netflix's best-effort tier, in Redis: fast and unsafe to retry. It can be, because the post filter recounts from stored events, which is Netflix's own answer for durable counts |
+| Uber's ad event processing (2021) | One-minute windows on Flink and Kafka with exactly-once semantics, because double-counted clicks overcharge advertisers. Each aggregate carries a unique id that downstream stores deduplicate on | Billing counts must not double | This design uses Flink and Kafka too, for speed, but takes billing exactness from the Spark pass over distinct event ids in S3, so the streaming job does not have to be exactly once |
+| Cloudflare's rate limiting (2017) | Counts inside each data centre, never centrally, with a two-counter sliding-window estimate that was wrong on 0.003% of 400 million requests in their analysis | Count near the traffic; keep decisions in local memory | The Redis scripts could keep two counters per key instead of 70 buckets when memory becomes the limit |
+| Envoy's rate limit service (open source) | Counters in Redis on the request path, an optional local cache of keys already over the limit, and failing open on a missed deadline | Fail open online; remember locally which keys are already over | This design takes the same route: Redis on the request path, fail open, local memory for what is already known. A purpose-built in-memory counting service is the next step only where Redis round trips or CPU become the limit |
 
 None of them puts an exact, globally consistent count on the request path. They count locally and accept a small error, or count durably and accept delay. This design does both, and lets the durable side correct the fast one.
 
 ## Open questions
 
 - Do collectors send batches, and of roughly what size? The [one-pod page](../one-pod/) shows why it matters.
-- Do collectors write the labelled events to Kafka, or does something else?
-- Which event store did the post filter read from? The draft assumes columnar files on object storage, read by Spark.
 - Are frequency caps rolling 24-hour windows or calendar days, and in whose time zone?
 
 ## What to do on Monday

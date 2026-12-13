@@ -38,7 +38,7 @@ Evaluating 10 million expressions per request is out of the question. The index 
 Where it breaks:
 
 - **Huge posting lists.** "Country is US" may hold millions of ads. Walk the most selective attributes first and stop expanding an ad once it cannot match. Ads that target only broad attributes are better found by section 3.
-- **Freshness.** A paused ad that keeps serving bills an advertiser who said stop. The index is rebuilt as immutable snapshots, with a stream of deltas from the campaign store applied in between, and a pause or a budget exhaustion goes out as a delta within seconds (target).
+- **Freshness.** A paused ad that keeps serving bills an advertiser who said stop. The index is rebuilt as immutable snapshots, with a stream of deltas from PostgreSQL's change stream applied in between, and a pause or a budget exhaustion goes out as a delta within seconds (target).
 - **Size.** 10 million ads at about 1 KB of targeting each is about 10 GB. That fits in every ad server's memory, so I'd replicate the index rather than shard it. Sharding by ad id across retrieval servers means a fan-out per request, and fan-out is tail latency. Shard only when the index no longer fits, and then measure the tail.
 
 ## 3. Embedding retrieval
@@ -60,7 +60,7 @@ Matching is not the same as allowed to show now. Before ranking, the ad server d
 | Invalid traffic: the request itself | The [pre-bid filter](../../ad-event-filter/online-filter/), in process | Microseconds, before retrieval even starts |
 | Status and schedule: paused, ended, outside its hours | The ad index | In memory |
 | Budget: campaign has nothing left today | Pacing state in memory ([budget pacing](../pacing/)) | In memory |
-| Frequency caps: this person has seen the campaign enough | `checkCaps` to the counting service | One call for all candidates, 5 ms timeout, fails open |
+| Frequency caps: this person has seen the campaign enough | `checkCaps` to Redis | One call for all candidates, 5 ms timeout, fails open |
 | Policy and brand safety: restricted categories, advertiser blocklists | The ad index and the request | In memory |
 
 Everything except the cap check is in memory, and the cap check is one call per request, not per ad.

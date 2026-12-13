@@ -16,11 +16,11 @@ The peak is 600,000 ad requests per second, with events at about the same rate: 
 | Tier | Load at peak | What it means |
 | --- | --- | --- |
 | Pre-bid filter | 600K lookups a second | In the ad servers' own process, a few microseconds each. It scales with the ad servers and adds nothing to size |
-| `checkCaps` | Up to 600K calls a second | The counting service's largest cost: about 30 cores at an assumed 50 µs per call. The counting service grows to 18 pods ([tuning one pod](../one-pod/)) |
+| `checkCaps` | Up to 600K script calls a second | Over a third of Redis's load. With the filter's counting calls, Redis Cluster runs 32 primaries and 32 replicas ([tuning one pod](../one-pod/)) |
 | Online event filter | About 600K events a second in batches of about 100 | 15 pods of 8 vCPU at 50% CPU, at an assumed 100 µs per event |
 | Post filter | The same event rate, minutes to hours later | Sized on its [own page](../post-filter/) |
 
-What holds the scale up: everything on the fast paths is in memory, every key has one owner so pods never synchronise, collectors batch, and every next step is taken on a measured trigger.
+What holds the scale up: everything on the fast paths is in memory except one Redis round trip, every key has one owner, its Redis slot, so pods never synchronise, collectors batch, and every next step is taken on a measured trigger.
 
 ## 2. Latency: p99 under 40 ms for the filter
 
@@ -33,7 +33,7 @@ A latency target is met by spending the budget on purpose and keeping three thin
 | Network, in and out | 4 ms |
 | Decode a batch of about 100 events, wait in the evaluation queue | 3 ms |
 | Signed id, lists, flags, stateless rules, all in memory | 2 ms |
-| Counting call, a hard 5 ms timeout | 5 ms |
+| Redis call, a hard 5 ms timeout | 5 ms |
 | Count rules, encode the reply | 2 ms |
 | Total | 16 ms, leaving 24 ms of margin |
 
@@ -41,11 +41,11 @@ The pre-bid filter costs the ad server microseconds, plus one `checkCaps` call w
 
 ### What keeps the tail down
 
-1. **One network hop, at most.** No queue, database or remote cache on the path.
-2. **Fan-out is tail amplification.** A batch that touches 8 counting owners waits for the slowest of 8 calls, so its p99 is roughly one call's p99.9. Two fixes:
-   - Collectors group events by user hash before batching, so most batches touch one owner.
-   - `checkCaps` is read-only, so it can be hedged: Finagle's backup requests send a second copy after a delay, within a bound on extra load. Each user has one owner, so the copy goes to the same instance over another connection. That cuts tails from the network and from a stalled connection, not from a slow owner; a slow owner is handled by the timeout. Increments are never hedged, because they are not idempotent.
-3. **No pauses.** Generational ZGC, single-writer shards with no locks, counting tables pre-sized so they never resize under load (every spike in the prototype was a resize), and exclusive cores so the pod is never throttled.
+1. **One network hop, at most.** One pipelined Redis round trip; no queue or database on the path.
+2. **Fan-out is tail amplification.** A batch that touches 8 Redis nodes waits for the slowest of 8 round trips, so its p99 is roughly one round trip's p99.9. Two fixes:
+   - The gateway routes event beacons by user hash, so most batches touch one node.
+   - `checkCaps` is read-only, so it can be hedged: after 2 ms (target) the same read goes to the shard's replica, which may be a few milliseconds behind. That cuts tails from a slow primary as well as from the network. Increments are never hedged, because they are not idempotent.
+3. **No pauses.** Generational ZGC in the filter pods, exclusive cores so no pod is throttled, and on Redis no persistence, so no fork or fsync ever stalls the main thread, plus short scripts with bounded work.
 4. **Fail fast, not late.** Hard timeouts, a partial verdict when counting is slow, and a bounded evaluation queue that rejects at once when full.
 5. **Measure honestly.** p99 and p99.9 at the caller, not only at the server, and measured from when each request was due, not when it was sent. A stalled load generator otherwise hides the tail.
 
@@ -58,10 +58,10 @@ The pre-bid filter costs the ad server microseconds, plus one `checkCaps` call w
 | Streaming post filter | Lag p99 under 2 minutes | Flags arrive late; billing is unaffected |
 | Batch, hourly provisional | Done within 30 minutes of the hour's end | Reports wait |
 | Batch, final daily | Each day's spend final by 06:00 the next day on 99.9% of days | Charges and reports run on provisional numbers longer; at month end it delays the invoice. Alert on its progress, not only its failure |
-| Analytics dashboards | Data fresh within 1 hour; p95 query under 2 s on pre-aggregated tables; 99.9% available | Dashboards go stale; nothing else is touched |
-| ML services | Training data daily and correct as of each event, labelled by final verdicts with their rule and list versions; online features pushed like flags and read in memory | A model scores on stale features, never on a remote call |
+| Advertiser reports (Query Service and OLAP) | Provisional rows from Flink within 5 minutes, final rows from Spark the next morning; p95 query under 2 s on pre-aggregated tables; 99.9% available | Reports go stale; nothing else is touched |
+| ML Service | Training data daily from final verdicts in S3, with their rule and list versions; real-time features from Flink within a minute | A model scores on stale features; the ad server falls back to the light ranker if the service misses its deadline |
 
-The rule underneath: an online target never depends on an offline system. Dashboards and models read copies, an analytics store and feature snapshots, never the billing tables. Internal targets stay tighter than anything promised outside.
+The rule underneath: an online target never depends on an offline system. Reports and models read copies, OLAP and feature snapshots, never the billing ledger in PostgreSQL. Internal targets stay tighter than anything promised outside.
 
 ## 4. Failover: losing a data centre
 
@@ -71,9 +71,9 @@ There are 3 data centres, and a user's traffic mostly stays in one. Replicate de
 | --- | --- | --- | --- |
 | Pre-bid and online filters | Active in every data centre, serving local traffic | Geographic routing moves the traffic to the others | Headroom only. The pods in section 1 are sized at 50% CPU for the whole peak, about a third in each of the 3 data centres. Lose one and the other two run the peak at about 75% CPU: the outage fits, but an attack during it eats the last margin |
 | Rules, lists, flags | Mirrored to every data centre | Already there | Small |
-| Counting state | Local to each data centre; a user's traffic mostly stays in one | Moved users start from zero. Bursts slip for up to 10 minutes; caps undercount until capped pairs return through the feedback loop | Nothing, by accepting it. Synchronising counts across data centres would add a cross-region round trip to every call, and the post filter keeps billing exact anyway |
+| Redis counting state | A Redis Cluster in each data centre, primaries and replicas in different zones; a user's traffic mostly stays in one data centre | Moved users start from zero. Bursts slip for up to 10 minutes; caps undercount until Flink writes capped pairs into the new data centre's Redis | Nothing, by accepting it. Cross-region replication of counts would add lag or a cross-region round trip, and the post filter keeps billing exact anyway |
 | Event pipeline | Local Kafka, three replicas across zones, mirrored to the central region | At most the last seconds not yet mirrored are lost. SDK resends to another data centre are safe, because signed ids and deduplication remove the copies ([late events and dedupe](../late-events/)) | Transfer of about 600K × 300 bytes, 180 MB a second or 15 TB a day (assumption); most of it is needed for central processing anyway |
-| Post filter | One primary region; the event store replicated to a second | The batch reruns in the second region. Streaming either runs a warm standby or falls back to hourly batch flags | A warm standby doubles streaming compute; falling back is free but slows the feedback loop |
+| Post filter | One primary region; S3 replicated to a second | The batch reruns in the second region. Streaming either runs a warm standby or falls back to hourly batch flags | A warm standby doubles streaming compute; falling back is free but slows the feedback loop |
 
 Is it expensive? Not on the online side: it is mostly the headroom already carried for attack surges. The real costs are cross-region transfer, a second copy of storage, and whether to keep a warm streaming standby. I'd run the online tiers active-active, never synchronise counts, keep one central post filter with replicated storage and a cold batch rerun, and add the warm streaming standby only if a slower feedback loop during an outage would cost real money.
 
@@ -86,12 +86,12 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 | Signal | Why it is critical |
 | --- | --- |
 | Online p99 or error rate over budget, measured at the ad servers and collectors | The serving path is slowing |
-| Fail-open rate: `checkCaps` timeouts and partial verdicts | Caps and bursts are not being enforced |
+| Fail-open rate: `checkCaps` timeouts and partial verdicts, by Redis shard | Caps and bursts are not being enforced |
 | A sudden change in the invalid traffic rate, by rule, source or data centre | A drop usually means a filter broke; a spike, an attack or a bad list. Alert on change, not level |
 | Age of the list and flag versions in any pod | A feed has silently stopped |
 | Streaming lag beyond the feedback target | Attacks run longer than they should |
 | Final batch pass at risk of missing its daily deadline, above all at month end | The monthly invoice would be cut from provisional numbers |
-| Event counts that do not reconcile between stages: collector, Kafka, store, batch | Lost events are lost money |
+| Event counts that do not reconcile between stages: ingestion, Kafka, S3, Spark | Lost events are lost money |
 
 ### Watch daily
 
@@ -103,7 +103,7 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 ### To diagnose
 
 - JVM: GC pauses, bytes allocated per event, throttled CPU periods, evaluation queue depth.
-- Counting service: table fill and resizes, flag set size against its cap.
+- Redis: main-thread CPU per shard, slow log, memory against `maxmemory`, replication lag, failovers; flag set size against its cap in the filter pods.
 - Kafka: consumer lag and under-replicated partitions.
 
 Every verdict carries its rule and list versions, so any number on a dashboard can be traced to the rule behind it.

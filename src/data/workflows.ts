@@ -18,6 +18,9 @@ export interface FlowEdgeData {
   dashed?: boolean;
   via?: [string, string];
   tallVia?: [string, string];
+  step?: string;
+  detail?: string;
+  both?: boolean;
 }
 
 export interface FlowDefinition {
@@ -25,6 +28,7 @@ export interface FlowDefinition {
   edges: FlowEdgeData[];
   wide?: Record<string, { x: number; y: number }>;
   tall?: Record<string, { x: number; y: number }>;
+  walk?: 'edges';
 }
 
 export const taskFlow: FlowDefinition = {
@@ -808,5 +812,161 @@ export const hedgeFundFlow: FlowDefinition = {
     risk: { x: 480, y: 140 },
     broker: { x: 240, y: 140 },
     ledger: { x: 0, y: 140 },
+  },
+};
+
+export const adsPlatformFlow: FlowDefinition = {
+  walk: 'edges',
+  nodes: [
+    {
+      id: 'client',
+      title: 'Client',
+      subtitle: 'App or browser',
+      detail: 'The social app. It asks for ads as the feed loads, then reports what rendered and what was clicked, each event carrying the signed impression id the ad server issued.',
+      kind: 'human',
+      icon: 'phone',
+    },
+    {
+      id: 'advertiser',
+      title: 'Advertiser',
+      subtitle: 'Campaigns and reports',
+      detail: 'Creates campaigns, sets budgets, bids, targeting and frequency caps, and reads delivery and invalid traffic reports.',
+      kind: 'human',
+      icon: 'send',
+    },
+    {
+      id: 'gateway',
+      title: 'LB / Gateway',
+      subtitle: 'Routes by path',
+      detail: 'Terminates TLS, authenticates, and routes ad requests, event beacons and advertiser API calls to separate backend pools, so a reporting spike can never starve ad serving or event intake.',
+      kind: 'gate',
+      icon: 'route',
+    },
+    {
+      id: 'query',
+      title: 'Query Service',
+      subtitle: 'Advertiser API',
+      detail: 'Campaign management writes go to PostgreSQL; report reads go to OLAP. It never reads Redis or Kafka, so advertiser traffic stays off the serving path.',
+      kind: 'service',
+      icon: 'table',
+    },
+    {
+      id: 'adserver',
+      title: 'Ad Server',
+      subtitle: 'Pick and price ads',
+      detail: 'Runs the pre-bid filter in process, then targeting, ranking, the auction and pacing. Holds the ad index, lists, flags and pacing multipliers in memory.',
+      kind: 'core',
+      icon: 'gauge',
+    },
+    {
+      id: 'ingestion',
+      title: 'Ingestion Service',
+      subtitle: 'Online filter',
+      detail: 'Two Finatra tiers: event collectors in front, and the online filter they call with filterEvents. Every event gets a verdict inside that call, from lists, flags and rules in memory plus one Redis round trip for counts and caps, then writes the labelled events to Kafka.',
+      kind: 'core',
+      icon: 'shield',
+    },
+    {
+      id: 'postgres',
+      title: 'PostgreSQL',
+      subtitle: 'Campaigns and ledger',
+      detail: 'The system of record for advertisers, campaigns, budgets, bids, targeting and caps, and the billing ledger: final daily spend, invoices and invalid activity credits.',
+      kind: 'store',
+      icon: 'database',
+    },
+    {
+      id: 'redis',
+      title: 'Redis',
+      subtitle: 'Counting service',
+      detail: 'Redis Cluster in each data centre. Short-window counts and frequency caps, keyed so each user lives in one slot, plus spend, capped pairs and pacing state. Nothing in it is the only copy of anything billing needs.',
+      kind: 'store',
+      icon: 'layers',
+    },
+    {
+      id: 'kafka',
+      title: 'Kafka',
+      subtitle: 'Labelled events',
+      detail: 'Labelled events keyed by user, the ad server’s auction log, and the compacted topics that carry rules, lists and flags back to the fast paths.',
+      kind: 'service',
+      icon: 'radio',
+    },
+    {
+      id: 'olap',
+      title: 'OLAP',
+      subtitle: 'Reports',
+      detail: 'Pre-aggregated delivery and invalid traffic tables by campaign, hour and dimension. Flink writes provisional rows; Spark replaces them with final ones.',
+      kind: 'store',
+      icon: 'database',
+    },
+    {
+      id: 'flink',
+      title: 'Flink',
+      subtitle: 'Streaming post filter',
+      detail: 'Counts by serve time over windows up to 24 hours, deduplicates, finds keys to flag and pairs at their cap, and keeps per-campaign spend seconds behind.',
+      kind: 'core',
+      icon: 'refresh',
+    },
+    {
+      id: 's3',
+      title: 'S3',
+      subtitle: 'Event store',
+      detail: 'Every labelled event as columnar files partitioned by receive hour, so a finished hour is never rewritten. The input of record for billing.',
+      kind: 'store',
+      icon: 'folder',
+    },
+    {
+      id: 'ml',
+      title: 'ML Service',
+      subtitle: 'Ranking and features',
+      detail: 'Serves the ranking models and their real-time features. Trains on final verdicts from S3, so invalid traffic is never a label.',
+      kind: 'service',
+      icon: 'bot',
+    },
+    {
+      id: 'spark',
+      title: 'Spark Jobs',
+      subtitle: 'Batch post filter',
+      detail: 'Hourly provisional and daily final passes: exact dedupe, exact frequency caps, sophisticated invalid traffic, final verdicts and each day’s spend.',
+      kind: 'core',
+      icon: 'approve',
+    },
+  ],
+  edges: [
+    { from: 'client', to: 'gateway', step: '1', detail: 'The client sends ad requests as the feed loads, and impression and click events after the ads render. One entry point; the gateway splits them by path.' },
+    { from: 'gateway', to: 'adserver', step: 'A', detail: 'Ad requests go to the ad server, which answers within 100 ms (target) with the ads, their prices and signed impression ids.' },
+    { from: 'adserver', to: 'redis', step: 'B', both: true, detail: 'One read-only call per ad request: which candidate campaigns this user has reached the cap for, and the campaign spend that pacing has committed. 5 ms timeout; on a miss, serve without it.' },
+    { from: 'adserver', to: 'ml', via: ['st', 't'], step: 'C', detail: 'One batched call per request to score about 200 candidates with the heavy ranking model.' },
+    { from: 'gateway', to: 'ingestion', step: '2', detail: 'Event beacons go to the ingestion service, about 600K events a second at peak, in batches.' },
+    { from: 'ingestion', to: 'redis', via: ['st', 'tb'], step: 'D', both: true, detail: 'Inside the call: one pipelined round trip per Redis node the batch touches. A Lua script per user or IP increments the short windows and checks and records frequency caps atomically, and returns the counts. 5 ms timeout; on a miss, partial verdicts.' },
+    { from: 'ingestion', to: 'kafka', step: '3', detail: 'Each event is written with its verdict, rule id and rule and list versions, keyed by user, after the verdict. No event waits on Kafka for its verdict.' },
+    { from: 'kafka', to: 'flink', step: '4', detail: 'Flink reads the labelled events seconds behind.' },
+    { from: 'flink', to: 'redis', via: ['sl', 'rt'], step: '5', both: true, detail: 'Flink writes back what the fast paths act on: capped pairs, per-campaign spend for pacing, and long-window counts. It reads campaign settings, caps and budgets, that PostgreSQL loaded into Redis.' },
+    { from: 'flink', to: 'ml', step: '6', detail: 'Real-time features for ranking: recent engagement per user and recent action rates per ad.' },
+    { from: 'flink', to: 'olap', via: ['st', 'tb'], step: '7', detail: 'Provisional per-minute aggregates, so advertisers see delivery within minutes. Marked provisional until Spark replaces them.' },
+    { from: 'kafka', to: 's3', step: '8', detail: 'A sink writes every event to S3, partitioned by receive hour, exactly once per offset range.' },
+    { from: 's3', to: 'spark', step: '9', detail: 'Spark reads finished hours: hourly for provisional numbers, then the final daily pass after a 2-hour margin (assumption).' },
+    { from: 'spark', to: 'olap', via: ['r', 'rt'], step: '10', detail: 'Final aggregates replace the provisional rows for the same campaign and hour, so reports converge on what is billed.' },
+    { from: 'spark', to: 'postgres', via: ['r', 't'], step: '11', detail: 'Final daily spend by 06:00 the next day (target), invalid traffic disclosures, and credits for anything found after an invoice.' },
+    { from: 'postgres', to: 'redis', via: ['b', 't'], step: '12', detail: 'Campaign settings the hot paths need, caps, budgets and status, loaded from PostgreSQL’s change stream within seconds.' },
+    { from: 'advertiser', to: 'gateway', step: '13', detail: 'Advertisers use the web app and the API through the same gateway, on a separate route and pool.' },
+    { from: 'gateway', to: 'query', step: '14', detail: 'Authenticated advertiser calls go to the query service.' },
+    { from: 'query', to: 'postgres', step: '15', detail: 'Campaign management: create and change campaigns, budgets, bids, targeting and caps; read invoices and credits.' },
+    { from: 'query', to: 'olap', via: ['st', 't'], step: '16', detail: 'Reports: delivery, spend and invalid traffic by campaign and hour, read from pre-aggregated tables.' },
+  ],
+  wide: {
+    advertiser: { x: 0, y: 190 },
+    client: { x: 0, y: 380 },
+    gateway: { x: 250, y: 285 },
+    query: { x: 500, y: 0 },
+    adserver: { x: 500, y: 190 },
+    ingestion: { x: 500, y: 380 },
+    postgres: { x: 760, y: 0 },
+    redis: { x: 760, y: 190 },
+    kafka: { x: 760, y: 380 },
+    olap: { x: 1020, y: 0 },
+    flink: { x: 1020, y: 190 },
+    s3: { x: 1020, y: 380 },
+    ml: { x: 1280, y: 190 },
+    spark: { x: 1280, y: 380 },
   },
 };
