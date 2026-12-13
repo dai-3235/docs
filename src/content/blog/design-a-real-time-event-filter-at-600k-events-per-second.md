@@ -144,6 +144,8 @@ Worked example, with assumed key counts to replace by measurement:
 | Short window, 10 minutes, user and IP | 20 million | 20% | about 350 | about 2.4 GB in all |
 | Long window, 24 hours, four dimensions | 500 million | 10% | about 450 | about 51 GB, 102 GB with standbys |
 
+The prototype in section 12 measured 624 bytes per full short-window key, not 350, because an open-addressing map at most half full reserves bucket space for its empty slots too. Keep the buckets in a separate array indexed only by occupied keys, or budget for twice the estimate.
+
 The short tier fits in memory on a handful of pods. The long tier is why it uses a disk-backed store: 102 GB is about 10 GB of local disk per pod across 10 pods, with the hot keys in RocksDB's block cache.
 
 ## 5. The core flow, from start to finish
@@ -188,6 +190,7 @@ When a whole batch fails (a decode error, a rule that throws), the filter return
 | Problem | What you see | What the design does |
 | --- | --- | --- |
 | Kafka producer blocks a Netty thread | Filter p99 jumps whenever the Kafka cluster is slow, though Kafka is "async" | `send()` blocks for up to `max.block.ms` (a minute by default) when its buffer is full or metadata is missing. Only the background flusher calls it, with `max.block.ms` near zero; a full buffer drops long-window increments and counts the drop, never stalls the call |
+| Counting table grows under load | Calls to one counting shard stall for tens of milliseconds at a time | A hash table that doubles copies every bucket ring on the one thread that owns those keys. Pre-size each shard for the active keys in its longest window, and evict idle keys by generation: two tables, the older one dropped every 10 minutes. Never grow on the hot path |
 | Counting instance restarts | Short-window counts for its keys reset; a burst on those keys passes for a few minutes | Accepted by design: short windows refill within 10 minutes, and the long-window tier catches what passes |
 | Slow counting instance | Every filter call touching its keys waits | 5 ms timeout, partial verdicts, and ejection of a failing instance from the hash ring |
 | Retry storms from collectors | A slow filter gets retried and gets slower | Finagle retry budgets on the collector side; the filter rejects early with a concurrency limit, and a rejection is a nack the client can retry elsewhere |
@@ -430,7 +433,9 @@ Worked example, with assumed costs to replace by measurement:
 | Counting service | 1.2M increments/s on two dimensions, in 24K calls/s | 2 µs per increment, 50 µs per call | 4 | 8 | 4 × 4 vCPU, 8 GiB, the minimum for spread |
 | Long-window counter | 1M increments/s after combining | 20 µs per increment | 20 | 40 | 10 × 4 vCPU, 8 GiB, 50 GB local SSD |
 
-That is 30 pods and about 200 vCPUs, plus the Kafka cluster, sized on its own. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
+That is 30 pods and about 200 vCPUs, plus the Kafka cluster, sized on its own.
+
+Treat the 100 µs per event as an upper bound, not a guess at the middle. The prototype in section 12 evaluated 5,000 rules in single-digit microseconds per event, so most of the real cost will be decode, the network and Finagle, which only a real pod can measure. If that holds, the filter tier is several times smaller than this table. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 
 ### Step 5: partitions, the one thing sized up front
 
@@ -458,6 +463,22 @@ Proposal.
 - **Concurrency.** A test that asserts no count or rule state is reachable from more than one writer thread, and a rule swap under full load.
 - **Failure drills.** Kill a counting instance during an attack replay and measure what passes. Do a rolling restart of every tier at peak.
 
+### What a prototype showed
+
+A throwaway prototype of the filter's threading and the counting shards, in plain Java with no dependencies, is on the [`prototype/event-filter`](https://github.com/dai-3235/docs/tree/prototype/event-filter/prototypes/event-filter) branch. It leaves out the network, Thrift, Finagle and Kafka, so it checks the concurrency design and the cost of the work, not the platform. One run on a 10-core laptop:
+
+| Question | Result | What it changes |
+| --- | --- | --- |
+| Does the bucket ring count correctly, with late events? | 0 mismatches against a slow reference over 8,000 queries | Nothing |
+| Do single-writer shards lose updates? | None; a shared store without locks lost about 320,000 of 1.6 million | Nothing; the unlocked version shows why the rule exists |
+| Single-writer shards against lock stripes | 12.6M against 9.7M increments a second with even keys; 30.9M against 20.1M with 90% hot keys | Confirms the choice, and the gap widens under attack |
+| Cost of evaluation | 0.14 µs per event with 50 rules; single-digit µs with 5,000 | The 100 µs planning figure is an upper bound (section 11) |
+| Does evaluating on the I/O thread hurt? | Not with cheap rules. With 5,000 rules at 200K events a second, p99 15.5 ms, against 0.75 ms for the evaluation pool at twice the load | The trap is real exactly when rules are heavy |
+| What made p99 spike? | Every spike, 133 to 153 ms, came in a run where a counting table resized | A new row in the production table (section 5) |
+| Memory per short-window key | 624 bytes, about twice the estimate | Section 4 |
+
+Every figure is one run on one laptop, and the laptop's efficiency cores made low load look slower than high load. Run it three times, then run its load test against a real pod.
+
 ## 13. Limits of this design
 
 - A burst on keys owned by a restarting counting instance passes for up to 10 minutes; the long-window tier and corrections catch it later.
@@ -465,6 +486,19 @@ Proposal.
 - Long-window flags arrive seconds late; their effect on earlier events comes through corrections, not verdicts.
 - Threshold rules catch volume, not a careful adversary spread thin across many keys.
 - Every per-event cost, key count and pod count above is an assumption until one pod is measured.
+
+## How this compares
+
+Four published systems that count at scale, and what each says about this design. Each row uses only what the source states.
+
+| System | What it does | What it confirms | What it changes |
+| --- | --- | --- | --- |
+| Netflix's distributed counter, as reported by InfoQ (Netflix's own post could not be read for this draft) | Offers best-effort counting on EVCache, for low latency and cost, and eventually consistent counting that logs each count as an immutable event with an idempotency key and rolls the events up in time windows in the background. InfoQ reports close to 75,000 count requests a second with single-digit millisecond latency | Two tiers that trade accuracy for speed, as here: a fast in-memory tier and a durable event-driven one | Idempotency keys make retries safe. A key per `filterEvents` batch would stop retried calls double-counting, if exact short-window counts ever matter |
+| Uber's ad event processing (2021) | Aggregates ad events in one-minute tumbling windows on Flink and Kafka with exactly-once semantics: transactional writes, `read_committed` reads and checkpoints every 2 minutes, because double-counted clicks overcharge advertisers. Each aggregate carries a UUID that downstream stores use to deduplicate | Kafka for the slow, durable path, with windows on server-side time buckets | This design is at-least-once because its counts are fraud thresholds, not invoices. Its corrections do reach billing, so each correction needs a unique id that billing deduplicates on, as Uber's aggregates have |
+| Cloudflare's rate limiting (2017) | Counts in an isolated system inside each data centre, because sending every counter to one central point has far too much latency. It keeps counters in memcache and approximates a sliding window from two fixed-window counters, wrongly allowing or limiting 0.003% of 400 million requests in their analysis. Increments are asynchronous, and mitigation state is cached in server memory | Count near the traffic, never centrally on the request path; keep the decision (flags) in local memory | The short tier could keep two counters per key instead of 70 buckets, about 35 times less memory for a small, measured error. That is the next step when short-window memory becomes the limit |
+| Envoy's rate limit service (open source) | A Go and gRPC service on the request path with counters in Redis and per-second to per-day limits. It optionally caches keys already over the limit locally so it stops asking Redis about them, and can stop incrementing a key once it is over the limit. On a missed deadline it returns an error and the caller applies its failure mode, allowing the request by default | Fail open on the request path; stop counting keys that are already over the limit, the same defence as skipping flagged keys here | A shared Redis store is the right design at moderate rates, and much simpler. This design's single-writer counting service is only worth it at rates where Redis round trips and hot Redis shards become the bottleneck |
+
+The pattern across all four: nobody puts an exact, globally consistent count on the request path. They either count locally and accept a small error, or count durably and accept delay. This design does both, split by window length.
 
 ## Open questions
 
@@ -487,6 +521,10 @@ TODO: Link the matching doc or post.
 
 ## Sources
 
+- Netflix's distributed counter, InfoQ's report (Netflix's post returned an error to automated reading): https://www.infoq.com/news/2024/12/netflix-distributed-counter/ ; Netflix's own post: https://netflixtechblog.com/netflixs-distributed-counter-abstraction-8d0c45eb66b2
+- Uber, Real-Time Exactly-Once Ad Event Processing with Apache Flink, Kafka, and Pinot: https://www.uber.com/en-US/blog/real-time-exactly-once-ad-event-processing/
+- Cloudflare, Counting things, a lot of different things: https://blog.cloudflare.com/counting-things-a-lot-of-different-things/
+- Envoy rate limit service README: https://github.com/envoyproxy/ratelimit
 - Finagle, Threading Model: https://twitter.github.io/finagle/guide/ThreadingModel.html
 - Finagle, Flags (`netty4.numWorkers`, `netty4.useNativeEpoll`, offload): https://twitter.github.io/finagle/guide/Flags.html
 - Finagle, Clients (timeouts, retry budgets, load balancers): https://twitter.github.io/finagle/guide/Clients.html
