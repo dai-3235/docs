@@ -147,7 +147,7 @@ Virtual threads don't change this picture. They make blocking code cheap to run 
 | Background feed stalls | Lists and flags stop updating | Keep answering from the last versions; alert on the age of each version, not on the feed's errors |
 | Retry storms from collectors | A slow filter gets retried and gets slower | Finagle retry budgets on the collectors; a concurrency limit on the filter so overload is rejected at once with a nack |
 | Logged-out traffic on caps | One Redis shard pegged by user "unknown" | Key by device when there is no user; skip caps when there is neither |
-| A whole batch fails | A decode error or a rule that throws | Return "unevaluated" for the affected events, never an error. The post filter judges them |
+| A whole batch fails | A decode error or a rule that throws | Return "unchecked" for the affected events, never an error. The post filter judges them |
 | A big key or a slow script | One Redis shard stalls, and every key on it waits | Fixed-size structures per key, scripts with bounded work, and alerts on Redis's slow log and latency monitor |
 
 Finagle defaults that matter here, from its docs: a client's request timeout is unbounded by default; retries draw from a budget of about 20% of requests plus 10 a second; a server's concurrency limit is off by default. Set all three. On the Redis client, set a command timeout and never let it retry an increment.
@@ -156,7 +156,7 @@ Finagle defaults that matter here, from its docs: a client's request timeout is 
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
-| `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag, rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
+| `filterEvents` (Thrift) | Collector to filter | batch of events | a status and reason per event, a partial flag, the rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
 | `checkCaps` (Redis script) | Ad server to Redis | user or device, candidate campaigns and their caps | the campaigns at their cap | Yes |
 | `countAndCheck` (Redis script) | Filter to Redis, one call per key, pipelined per node | combined increments, cap checks and releases for one user or IP | short-window counts and over-cap answers | No; the filter does not retry it |
 

@@ -16,26 +16,26 @@ This page collects every interface of the ad event filter: the calls on the serv
 - **Repeat safety is stated per call.** Each operation below says whether a retry is safe, and what a retry can cost.
 - **Overload is a nack, not a slow answer.** A full evaluation queue rejects at once with a retryable nack, so the caller can go elsewhere while it still has time.
 - **Compatible changes only.** Thrift fields are optional, numbered and never reused; HTTP APIs add fields and never change one's meaning. Breaking changes get a new method or a new path.
-- **Every decision names its versions.** Any verdict carries the rule set version and list versions it used, so it can be explained and audited later.
+- **Every decision names its versions.** Every result carries the rule set version and list versions it used, so it can be explained and audited later.
 
 ## 2. Hot-path calls
 
 | Operation | Caller to callee | Deadline (target) | Safe to repeat | On failure |
 | --- | --- | --- | --- | --- |
-| `filterEvents` | Collector to online filter | 40 ms p99, collector timeout 50 ms | Yes. Online counts may double; the post filter counts distinct events | The collector stores the events as unevaluated; the post filter judges them |
+| `filterEvents` | Collector to online filter | 40 ms p99, collector timeout 50 ms | Yes. Online counts may double; the post filter counts distinct events | The collector stores the events as unchecked; the post filter judges them |
 | `checkCaps` | Ad server to Redis, one script call on the user's slot | 5 ms | Yes; read-only, so it may be hedged to the replica | The ad server serves without it (fails open) |
-| `countAndCheck` | Ingestion service to Redis, one script call per user or IP, pipelined per node | 5 ms | No; increments are not idempotent, so it is never retried or hedged | Verdicts from lists, flags and rules only, marked partial |
+| `countAndCheck` | Ingestion service to Redis, one script call per user or IP, pipelined per node | 5 ms | No; increments are not idempotent, so it is never retried or hedged | Results from lists, flags and rules only, marked partial |
 
 The pre-bid filter's list and flag checks have no RPC at all. They are a library call inside the ad server, `PrebidFilter.check(request)`, reading the same versioned data the online filter holds ([online filter](../online-filter/)).
 
 A sketch of the main contract:
 
 ```txt title="event_filter.thrift"
-enum Verdict {
+enum Status {
   VALID = 1,
   INVALID = 2,
   OVER_CAP = 3,
-  UNEVALUATED = 4
+  UNCHECKED = 4
 }
 
 struct Event {
@@ -46,27 +46,21 @@ struct Event {
   5: optional string deviceId
   6: optional binary ip
   7: optional string userAgent
-  8: optional string siteOrApp
-  9: optional i64 campaignId
-  10: optional i64 adId
 }
 
-struct EventVerdict {
-  1: optional string eventId
-  2: optional Verdict verdict
-  3: optional string ruleId
+struct Result {
+  1: optional Status status
+  2: optional string reason
 }
 
 struct FilterRequest {
-  1: optional string batchId
-  2: optional list<Event> events
+  1: optional list<Event> events
 }
 
 struct FilterResponse {
-  1: optional list<EventVerdict> verdicts
+  1: optional list<Result> results
   2: optional bool partial
-  3: optional string ruleSetVersion
-  4: optional map<string, string> listVersions
+  3: optional string versions
 }
 
 service EventFilter {
@@ -88,7 +82,10 @@ Notes on the shapes:
 - **The event id is the signed impression token**, not a field the client chooses ([late events and dedupe](../late-events/)). Serve time is read from the token; receive time is set by the collector.
 - **The cap key is the user id, or the device id for logged-out traffic.** A request with neither skips caps.
 - **Candidate lists are bounded**, 500 campaigns per `checkCaps` (assumption), because a long script stalls every other key on its Redis shard.
-- **One verdict per event, in request order**, so a collector can match them without a lookup.
+- **One result per event, in request order**, so a collector matches them by position and needs no event id in the reply.
+- **Four statuses, each with a different consequence.** `INVALID` is never billed and is reported as invalid traffic. `OVER_CAP` is real traffic that is not billed, and is not invalid traffic. `UNCHECKED` means the filter could not decide, so the post filter will. `reason` is the rule that fired, empty when the event is valid. The other pages call this status the event's verdict.
+- **Campaign and ad are not in the request.** They are inside the signed impression token, so a client cannot change who pays. The site or app comes from the token too.
+- **`versions` is one string**, such as `rules=812;lists=4411`, stored with every event, so any result can be traced to the exact rules and lists behind it.
 
 ## 3. Data contracts on the topics
 
