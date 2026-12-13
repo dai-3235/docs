@@ -1,7 +1,7 @@
 ---
 title: "Post filter: exact counts from stored events, before billing"
 description: "The offline half of the ad event filter: a streaming job that feeds the online filter, and a batch pass that produces exact counts, caps and the billable set."
-draft: true
+draft: false
 sidebar:
   label: Post filter
   order: 4
@@ -9,14 +9,7 @@ sidebar:
 
 The [online filter](../online-filter/) decides in milliseconds from one batch, and it is allowed to be a little wrong. The post filter decides again from every stored event, with hindsight, and it is not. Its batch pass produces the set billing charges for. Its streaming job feeds what it learns back to the online filter within minutes.
 
-## Owner points
-
-- It will be like without Kafka, but offline we still need counting from the events.
-- Post filter is basically offline data. It's already in the database, and we do another offline filter counting, such as based on the time frequency or frequency cap.
-
 ## 1. Two jobs, one input
-
-Proposal.
 
 ```mermaid
 flowchart LR
@@ -81,7 +74,7 @@ Every difference between the online verdict and the final one is a measurement o
 
 ## 5. Sizing
 
-Proposal, with assumed costs to replace by measurement:
+With assumed costs to replace by measurement:
 
 | Job | Load | Cost (assumption) | Size |
 | --- | --- | --- | --- |

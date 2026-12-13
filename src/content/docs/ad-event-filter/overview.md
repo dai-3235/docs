@@ -1,7 +1,7 @@
 ---
 title: "Ad event filter: system overview"
 description: "A system design for filtering invalid ad traffic at 600K events per second: the online filter, the post filter, the feedback loop between them, and compliance."
-draft: true
+draft: false
 sidebar:
   label: Overview
   order: 1
@@ -20,16 +20,9 @@ It is a design with labelled targets and assumptions, not a report on a running 
 | [Feedback and lists](../feedback-and-lists/) | How post-filter findings and data centre IP lists reach the online filter within a minute |
 | [Compliance](../compliance/) | What the MRC and IAB rules require, and which part of the system meets each one |
 
-## Owner points
-
-- design large scale in social media with 600K qps
-- it count should also cover the frequency cap count
-- For the counting services and filter, it should have an online filter and a post-filter
-- This is a bigger system, so I'd like to post it as a blog split into several system designs
-
 ## 1. Purpose and users
 
-Proposal. The filter exists so that billing and reporting count only events a person plausibly caused, and so the ad server stops spending on bots.
+The filter exists so that billing and reporting count only events a person plausibly caused, and so the ad server stops spending on bots.
 
 | User | What they need | When |
 | --- | --- | --- |
@@ -41,7 +34,7 @@ Proposal. The filter exists so that billing and reporting count only events a pe
 
 ## 2. Requirements
 
-Proposal. The 600K figure is events per second into the online filter. Every other target is a placeholder to confirm or replace.
+The 600K figure is events per second into the online filter. Every other figure is a target or an assumption.
 
 ### Functional requirements
 
@@ -135,7 +128,6 @@ None of them puts an exact, globally consistent count on the request path. They 
 - Do collectors write the labelled events to Kafka, or does something else?
 - Which event store did the post filter read from? The draft assumes columnar files on object storage, read by Spark.
 - Are frequency caps rolling 24-hour windows or calendar days, and in whose time zone?
-- Replace or confirm the targets above and the assumed costs and key counts on each page.
 
 ## What to do on Monday
 
