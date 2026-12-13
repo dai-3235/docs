@@ -26,6 +26,9 @@ public final class Main {
         if (mode.equals("all") || mode.equals("pod")) {
             pod();
         }
+        if (mode.equals("control")) {
+            control();
+        }
         System.out.println();
         System.out.println(ok ? "PROTOTYPE RUN COMPLETE" : "PROTOTYPE RUN COMPLETE, WITH FAILED CHECKS");
         System.exit(ok ? 0 : 1);
@@ -96,6 +99,23 @@ public final class Main {
                 print(PodSim.run("design: evaluation pool, hop back", service, FilterService.Mode.DESIGN, traffic, IO_THREADS, rate, 4));
             }
             print(PodSim.run("trap: evaluate on io thread", service, FilterService.Mode.IO_THREAD, traffic, IO_THREADS, trapRate, 4));
+            evaluation.shutdown();
+        }
+    }
+
+    private static void control() throws InterruptedException {
+        System.out.println();
+        System.out.println("CONTROL: heavy rules, counting shards pre-sized so they never resize");
+        Traffic traffic = new Traffic(8_192, BATCH, 0.05, 17);
+        try (ShardedCounting counting = new ShardedCounting(SHARD_THREADS, 1 << 21)) {
+            ThreadPoolExecutor evaluation = evaluationPool();
+            FilterService service = new FilterService(RuleSet.sample(1, 5_000, 1), new FlagSet(), counting, evaluation);
+            PodSim.run("warm-up", service, FilterService.Mode.DESIGN, traffic, IO_THREADS, 100_000, 4);
+            for (double rate : List.of(200_000.0, 400_000.0)) {
+                print(PodSim.run("design: 2 io + 6 evaluation threads", service, FilterService.Mode.DESIGN, traffic, IO_THREADS, rate, 4));
+            }
+            print(PodSim.run("trap: evaluate on 2 io threads", service, FilterService.Mode.IO_THREAD, traffic, IO_THREADS, 200_000, 4));
+            print(PodSim.run("trap: evaluate on 6 io threads", service, FilterService.Mode.IO_THREAD, traffic, EVALUATION_THREADS, 200_000, 4));
             evaluation.shutdown();
         }
     }

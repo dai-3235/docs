@@ -10,6 +10,7 @@ Throwaway code that checks the assumptions in the system design post "Design a r
 ./run.sh micro      # cost per event, per increment, memory per key
 ./run.sh counting   # single-writer shards against lock stripes
 ./run.sh pod        # one pod, offered load stepped up
+HEAP=10g ./run.sh control   # heavy rules with pre-sized counting shards: no resizes, trap at equal load
 ```
 
 It needs JDK 22 or later (multi-file source launch) and nothing else. The JVM flags in `run.sh` are the ones the post recommends: fixed, pre-touched heap and ZGC.
@@ -37,15 +38,16 @@ What it does not model: the network, Thrift encoding, Finagle itself, Kafka, the
 | Counting, 6 callers, even keys | single-writer 12.6M increments/s, p99 0.19 ms; lock stripes 9.7M/s, p99 0.21 ms |
 | Counting, 90% hot keys | single-writer 30.9M/s, p99 0.09 ms; lock stripes 20.1M/s, p99 0.15 ms |
 | One pod, 5,000 rules, 400K events/s offered | all done, p99 0.75 ms, about 5 µs process CPU per event including the load generator |
-| Trap, 5,000 rules, 200K events/s, evaluation on the io thread | p99 15.5 ms, against 0.75 ms for the design at twice the load |
-| Store resize during a run | every p99 spike (133 to 153 ms) happened in a run where the store resized; no run without a resize spiked |
+| Store resize during a run | every p99 spike (133 to 153 ms) happened in a run where the store resized |
+| Control: same heavy run, shards pre-sized (10 GB heap) | no resizes, no spike: p99 2.2 ms at 200K, 0.9 ms at 400K |
+| Control: trap at equal load, 200K, 5,000 rules | evaluation on 2 io threads p99 7.7 ms; design (2 io + 6 evaluation) 2.2 ms; evaluation on 6 io threads 1.85 ms |
 
 ## What it means for the design
 
-1. **The 100 µs per event assumption is far too high for the rule work itself.** Evaluation with 5,000 rules costs single-digit microseconds. The real cost per event will be decode, the network and Finagle, which this prototype does not have. Measure on a real pod before sizing; the pod count in the post is likely several times too high.
+1. **Rule evaluation is not where the cost is.** Even 5,000 rules cost single-digit microseconds per event. This says nothing about decode, the network, Thrift or Finagle, which the prototype leaves out, so the post's 100 µs per event stays unverified in either direction until a real pod is measured.
 2. **Single-writer shards beat lock stripes, by more under hot keys** (1.3x even, 1.5x hot), and both are correct. The unlocked shared store loses updates, as expected.
-3. **The trap is real once evaluation is heavy.** With cheap rules it does not show; with heavy rules, evaluation on the io thread multiplies p99 by about 20.
-4. **A growing hash table is a latency bomb on a shard thread.** Doubling a table of 70-int bucket rings copies hundreds of MB on the one thread that owns those keys, and every call to that shard waits. The counting service must be pre-sized for the active keys in its longest window and must evict idle keys (for example by keeping two generations and dropping the older one every 10 minutes), never grow under load.
+3. **The trap here is thread count, not the io thread itself.** With cheap rules it does not show. With heavy rules at equal load, confining evaluation to 2 io threads gave 3.5x the design's p99, while 6 io threads matched it. What the prototype cannot show is Finagle's extra cost: a connection pinned to one I/O thread that also does every network read and write for its connections. That part of the argument rests on Finagle's docs.
+4. **A growing hash table is a latency bomb on a shard thread.** The control run confirms it: pre-sized shards never resized and never spiked. Doubling a table of 70-int bucket rings copies hundreds of MB on the one thread that owns those keys, and every call to that shard waits. The counting service must be pre-sized for the active keys in its longest window and must evict idle keys (for example by keeping two generations and dropping the older one every 10 minutes), never grow under load.
 5. **Memory per key is about 2x the post's estimate** when bucket space is reserved for empty slots. Store buckets only for occupied keys, or budget for it.
 6. **Low load looked slower than high load** (p50 4.6 ms at 25K, 0.7 ms at 400K). On a laptop with efficiency cores, idle threads wake slowly. On a pod with dedicated cores this should disappear; check it there.
 
