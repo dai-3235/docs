@@ -4,7 +4,7 @@ description: "How an ads system predicts the chance a person acts on each candid
 draft: false
 sidebar:
   label: Ranking
-  order: 3
+  order: 4
 ---
 
 Retrieval hands over a few thousand ads this person may see. Ranking decides which are worth the slot. It predicts how likely this person is to take the action each advertiser pays for, and the [auction](../auction/) multiplies that prediction by the bid. That multiplication is the whole reason ranking is harder in ads than in a content feed: the prediction is not just an order, it is a price.
@@ -24,7 +24,7 @@ An ad's value in the auction is then, roughly, the bid times the predicted chanc
 | Stage | Ads | Model | Budget |
 | --- | --- | --- | --- |
 | Light ranking | about 1,500 to 200 | Small: a two-tower score or a compact tree model, on the ad server's CPU | 10 ms |
-| Heavy ranking | about 200 | Large: deep model with many feature crosses, on accelerators in a ranking service | 30 ms, one batched call per request |
+| Heavy ranking | about 200 | Large: deep model with many feature crosses, on accelerators in the ML Service | 30 ms, one batched call per request |
 
 The light stage exists to protect the heavy one. At 600K requests a second, 200 ads is 120 million heavy predictions a second; 2,000 would be ten times that. The light ranker only has to be good enough not to drop an ad the heavy ranker would have put on top, and that is what to measure it on: recall of the heavy ranker's top few, not its own accuracy.
 
@@ -34,7 +34,7 @@ If the heavy call misses its deadline, the request goes on with the light ranker
 
 | Kind | Examples | Freshness |
 | --- | --- | --- |
-| Person | interests, recent engagement, embeddings of recent history | Seconds to a day, from the feature store |
+| Person | interests, recent engagement, embeddings of recent history | Seconds to a day, from the ML Service's feature store, fed by Flink |
 | Ad | creative embedding, advertiser, historical action rates | Minutes to a day |
 | Context | surface, position in the feed, time of day, device, connection | The request |
 | Real-time counts | this person's ad engagement in the last minutes; the ad's recent action rate | Seconds, from streaming counters |

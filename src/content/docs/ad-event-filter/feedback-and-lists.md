@@ -13,8 +13,8 @@ The [post filter](../post-filter/) finds what the fast filters could not see: a 
 
 ```mermaid
 flowchart LR
-  ST["Post filter, streaming"] --> FL["Flags<br/>compacted topic"]
-  ST --> CP["Capped pairs<br/>compacted topic, keyed by user"]
+  ST["Flink<br/>post filter, streaming"] --> FL["Flags<br/>compacted topic"]
+  ST -- "step 5" --> CP["Capped pairs<br/>written into Redis"]
   BA["Post filter, batch"] --> LS["List service"]
   EXT["Industry and cloud lists"] --> LS
   AN["Analysts"] --> LS
@@ -23,13 +23,13 @@ flowchart LR
   LT --> AS
   FL --> ON["Every online filter pod<br/>background thread"]
   LT --> ON
-  CP --> CS["Counting service<br/>owner of each user"]
+  CP --> CS["Redis<br/>the user's cap hash"]
 ```
 
 | What | From | To | Delay (target) |
 | --- | --- | --- | --- |
 | Flag: a user, IP or device over a long-window threshold | Streaming job | Every online pod; every ad server, for general flags | Under a minute |
-| Capped pair: a user and campaign at the cap, until a time | Streaming job | The counting instance that owns the user, which answers the ad server's `checkCaps` | Under a minute |
+| Capped pair: a user and campaign at the cap, until a time | Flink | The user's cap hash in Redis, which the ad server's `checkCaps` reads (step 5 in the [high level design](../overview/#3-high-level-design)) | Under a minute |
 | New invalid sources found in the batch pass: data centre ranges, device farm ids, bad apps or sites | Batch pass, via the list service | Every ad server and online pod | The next list version after the pass |
 | Reference lists: data centre IPs, spiders and bots, blocked sources | Industry and cloud providers, via the list service | Every ad server and online pod | Under a minute after the list service takes a new version |
 
@@ -68,7 +68,7 @@ The ad servers and the online filter pods load lists and flags the same way, thr
 - **Flags** go into the flag set, a `ConcurrentHashMap` with this thread as its only writer, with expiry checked on read.
 - **Readiness.** A new pod is not ready until it has loaded the current version of every list and caught up on flags.
 
-The counting service does the same for capped pairs, keeping only the users it owns. Each counting instance reads the whole capped-pairs topic and drops what is not its own, which is cheap at the rate pairs reach their caps, and simpler than a topic per instance that would have to change on every reshard.
+Capped pairs take a shorter path. Flink writes them straight into the user's cap hash in Redis, where both the ad server and the ingestion service already look, so there is no topic to subscribe to and nothing to drop on a reshard.
 
 ## 5. Flags without flapping
 

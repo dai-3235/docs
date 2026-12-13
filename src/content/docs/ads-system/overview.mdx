@@ -7,39 +7,63 @@ sidebar:
   order: 1
 ---
 
+import Workflow from '../../../components/workflow/Workflow';
+import { adsPlatformFlow } from '../../../data/workflows';
+
 Every time someone scrolls a social feed, the feed asks the ads system for a few ads to place between posts. In under a tenth of a second the system has to pick, from millions of live ads, the few that are allowed to show to this person, are worth the most to them and to the advertisers, fit what each advertiser still has left to spend, and are priced fairly. This section walks through that request from start to finish. It is a design with labelled targets and assumptions, not a report on a running system.
 
 | Page | What it covers |
 | --- | --- |
-| Overview (this page) | The request journey, the funnel, the latency budget, and where the [ad event filter](../../ad-event-filter/overview/) comes in |
+| Overview (this page) | The high level design, the request journey, the funnel, the latency budget, and where the [ad event filter](../../ad-event-filter/overview/) comes in |
+| [API design](../api-design/) | The ad request, the calls the ad server makes, the auction log, campaign management, reporting and pacing contracts |
 | [Targeting and retrieval](../targeting/) | Who each ad may reach, and how millions of ads become a few thousand candidates in milliseconds |
 | [Ranking](../ranking/) | Predicting how likely this person is to act on each candidate, and turning that into a value |
 | [Bidding and the auction](../auction/) | How advertisers bid, who wins the slots, and what they pay |
 | [Budget pacing](../pacing/) | Spending each daily budget evenly, across three data centres, without overspending |
 
-## 1. The request journey
+## 1. High level design
+
+<Workflow client:visible flow={adsPlatformFlow} title="High level design: ads platform" height={600} />
+
+Press Play to walk the arrows in order, or select a box to read what it does. The ads system and the [ad event filter](../../ad-event-filter/overview/#3-high-level-design) share this one picture, because they share the ad server, Redis and the event pipeline. What each step means for ads:
+
+| Steps | What happens | Page |
+| --- | --- | --- |
+| 1, A | The client asks for ads as the feed loads; the gateway sends the request to the ad server | This page, section 2 |
+| B | The ad server reads frequency caps and its data centre's committed spend from Redis, and adds to committed spend when it wins | [Targeting](../targeting/), [pacing](../pacing/) |
+| C | The ad server sends about 200 candidates to the ML Service for heavy ranking | [Ranking](../ranking/) |
+| 2, D, 3 | Impressions and clicks are judged by the online filter and written to Kafka with their verdicts | [Online filter](../../ad-event-filter/online-filter/) |
+| 4, 5 | Flink turns valid events into campaign spend in Redis, which the pacing controller reads | [Pacing](../pacing/) |
+| 6 | Flink feeds real-time features to the ML Service | [Ranking](../ranking/) |
+| 8, 9, 11 | Events land in S3; Spark finalises each day's spend into the PostgreSQL ledger | [Post filter](../../ad-event-filter/post-filter/) |
+| 7, 10, 16 | Advertisers see delivery in OLAP: provisional from Flink, final from Spark | [Auction](../auction/) |
+| 12, 13, 14, 15 | Advertisers manage campaigns in PostgreSQL through the query service; caps, budgets and status reach Redis from its change stream | [Targeting](../targeting/) |
+
+Not drawn: the ad server's auction log goes to Kafka beside the events, and the ad server builds its in-memory ad index from PostgreSQL's change stream.
+
+## 2. The request journey
 
 ```mermaid
 sequenceDiagram
-  participant FS as Feed service
+  participant FS as Client, via gateway
   participant AS as Ad server
-  participant CS as Counting service
-  participant FT as Feature store
-  participant RK as Ranking models
+  participant CS as Redis
+  participant RK as ML Service
   FS->>AS: Ads for this user, this feed load (slots)
   AS->>AS: Pre-bid filter: lists and flags, in process
-  AS->>FT: User features, one call
+  AS->>RK: User features, one call
   AS->>AS: Targeting and retrieval from the in-memory ad index
-  AS->>CS: checkCaps for the candidates
+  AS->>CS: checkCaps for the candidates, committed spend
   AS->>AS: Drop capped, out-of-budget and paused ads
   AS->>RK: Light ranking, then heavy ranking
   AS->>AS: Auction with pacing multipliers, then ad load and spacing
+  AS->>CS: Add the winners' prices to committed spend
   AS-->>FS: Winning ads with signed impression ids and prices
 ```
 
-After the response, the ads that render send impression and click events. Those go through the [online event filter](../../ad-event-filter/online-filter/), feed a streaming spend counter for [pacing](../pacing/), and land in the event store, where the [post filter](../../ad-event-filter/post-filter/) finalises each day's spend. The final verdicts are also the labels the ranking models learn from, so invalid traffic is kept out of training as well as out of billing.
+After the response, the ads that render send impression and click events. Those go through the [online event filter](../../ad-event-filter/online-filter/), feed Flink's spend counter in Redis for [pacing](../pacing/), and land in S3, where the [post filter](../../ad-event-filter/post-filter/) finalises each day's spend. The final verdicts are also the labels the ranking models learn from, so invalid traffic is kept out of training as well as out of billing.
 
-## 2. The funnel
+## 3. The funnel
 
 Each stage is cheaper per ad than the next, so each one cuts the list down before the expensive work starts.
 
@@ -47,21 +71,21 @@ Each stage is cheaper per ad than the next, so each one cuts the list down befor
 | --- | --- | --- | --- | --- |
 | Live ads | about 10 million (assumption) | | | The ad index |
 | Targeting and retrieval | 10 million | about 2,000 | Microseconds, an index lookup | Ad server memory |
-| Eligibility: budget, pacing, caps, policy | 2,000 | about 1,500 | One cap call for all of them | Ad server, counting service |
+| Eligibility: budget, pacing, caps, policy | 2,000 | about 1,500 | One cap call for all of them | Ad server, Redis |
 | Light ranking | 1,500 | about 200 | Microseconds, a small model on CPU | Ad server |
-| Heavy ranking | 200 | about 200 scored | Tens of microseconds of accelerator time | Ranking service |
+| Heavy ranking | 200 | about 200 scored | Tens of microseconds of accelerator time | ML Service |
 | Auction | 200 | the slots in this feed load, usually 1 to 3 | Microseconds | Ad server |
 
 The numbers are placeholders. What matters is the shape: the heavy model sees a few hundred ads, never thousands.
 
-## 3. The latency budget
+## 4. The latency budget
 
 The ad server answers the feed service within 100 ms at p99 (target). The feed renders without ads if it does not, so a late answer is lost revenue, not an error.
 
 | Step | p99 budget |
 | --- | --- |
 | Pre-bid filter: lists and flags in process | under 1 ms |
-| User features, one feature store call | 5 ms |
+| User features, one ML Service call | 5 ms |
 | Targeting and retrieval | 10 ms |
 | Eligibility, with `checkCaps` (5 ms timeout, fails open) | 5 ms |
 | Light ranking | 10 ms |
@@ -72,21 +96,21 @@ The ad server answers the feed service within 100 ms at p99 (target). The feed r
 
 Two rules keep the tail inside it. Every remote call has a timeout and a fallback: no user features means a model without them, no caps means fail open, a late heavy ranker means the light ranker's order. And the expensive call, heavy ranking, runs once per request on a few hundred ads, batched, never once per ad.
 
-## 4. What the ad server holds, and what it calls
+## 5. What the ad server holds, and what it calls
 
 | Data | Where | Updated by | Freshness |
 | --- | --- | --- | --- |
-| Ad index: targeting, creative, bid settings, status | In memory, every ad server | A change stream from the campaign store | Seconds |
+| Ad index: targeting, creative, bid settings, status | In memory, every ad server | PostgreSQL's change stream | Seconds |
 | Lists, flags | In memory | The [feedback loop](../../ad-event-filter/feedback-and-lists/) | Under a minute |
-| Pacing multipliers per campaign | In memory | The pacing controller, on the same kind of subscription | Seconds |
+| Pacing multipliers per campaign | In memory | The pacing controller writes them to Redis; ad servers reload them every few seconds | Seconds |
 | Light ranking model | In memory | Model releases | Hours to days |
-| User features | Feature store, one call | Streaming and batch jobs | Seconds to a day |
-| Frequency caps | Counting service, one call | The online event filter | Seconds |
-| Heavy ranking | Ranking service, one call | Model releases | Hours to days |
+| User features | ML Service, one call | Flink (step 6) and batch jobs | Seconds to a day |
+| Frequency caps, committed spend | Redis, one call (step B) | The online event filter (D), Flink (5), the ad server itself | Seconds |
+| Heavy ranking | ML Service, one call (step C) | Model releases | Hours to days |
 
 The pattern from the event filter holds here too: whatever can be pushed is pushed and held in memory, and the request makes as few remote calls as it can, each with a timeout and a fallback.
 
-## 5. Scale
+## 6. Scale
 
 At 600K ad requests per second, the heavy ranker is the big number: 600K requests times about 200 ads is 120 million predictions a second. That is why it runs on accelerators, batches a request's ads into one call, and why the light ranker earns its place by keeping that 200 from becoming 2,000. Everything else in the request is memory lookups and small CPU models, and scales by adding ad servers.
 
@@ -98,7 +122,7 @@ At 600K ad requests per second, the heavy ranker is the big number: 600K request
 
 ## What to do on Monday
 
-Draw your own funnel as in section 2, with real counts and real cost per ad at each stage. The stage where count times cost is largest is where your money and your tail latency go.
+Draw your own funnel as in section 3, with real counts and real cost per ad at each stage. The stage where count times cost is largest is where your money and your tail latency go.
 
 ## Sources
 

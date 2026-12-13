@@ -29,7 +29,7 @@ interface CardData extends Record<string, unknown> {
   subtitle: string;
   kind: FlowKind;
   icon: FlowIcon;
-  step: number;
+  step: number | null;
   state: 'idle' | 'active' | 'done';
   selected: boolean;
 }
@@ -60,7 +60,8 @@ function Card({ data }: NodeProps<Node<CardData>>) {
       <Handle type="target" position={Position.Top} id="t" className="wf-handle" />
       <Handle type="target" position={Position.Left} id="l" className="wf-handle" />
       <Handle type="target" position={Position.Right} id="rt" className="wf-handle" />
-      <span className="wf-step">{data.step}</span>
+      {data.step !== null && <span className="wf-step">{data.step}</span>}
+      <Handle type="source" position={Position.Top} id="st" className="wf-handle" />
       <span className="wf-icon">
         <Icon size={20} strokeWidth={2} />
       </span>
@@ -128,6 +129,9 @@ function Canvas({ flow, title, height }: Props) {
   }, []);
 
   const order = flow.nodes.map((n) => n.id);
+  const byEdge = flow.walk === 'edges';
+  const stops = byEdge ? flow.edges.length : order.length;
+  const activeEdge = byEdge && active >= 0 ? flow.edges[active] : null;
   const layoutResult = useMemo(() => arrange(flow, vertical), [flow, vertical]);
 
   const nodes = useMemo<Node<CardData>[]>(
@@ -144,21 +148,30 @@ function Canvas({ flow, title, height }: Props) {
           subtitle: n.subtitle,
           kind: n.kind,
           icon: n.icon,
-          step: i + 1,
-          state: active === i ? 'active' : active > i ? 'done' : 'idle',
+          step: byEdge ? null : i + 1,
+          state: byEdge
+            ? activeEdge && (activeEdge.from === n.id || activeEdge.to === n.id)
+              ? 'active'
+              : 'idle'
+            : active === i
+              ? 'active'
+              : active > i
+                ? 'done'
+                : 'idle',
           selected: selected === n.id,
         },
       })),
-    [flow, layoutResult, active, selected],
+    [flow, layoutResult, active, selected, byEdge, activeEdge],
   );
 
   const edges = useMemo<Edge[]>(
     () =>
-      flow.edges.map((e) => {
+      flow.edges.map((e, index) => {
         const from = order.indexOf(e.from);
         const to = order.indexOf(e.to);
-        const live = (active >= 0 && to === active && from < to) || (selected !== null && (selected === e.from || selected === e.to));
-        const forward = to > from;
+        const walked = byEdge ? active === index : active >= 0 && to === active && from < to;
+        const live = walked || (selected !== null && (selected === e.from || selected === e.to));
+        const forward = byEdge || to > from;
         return {
           id: `${e.from}-${e.to}`,
           source: e.from,
@@ -167,15 +180,16 @@ function Canvas({ flow, title, height }: Props) {
           targetHandle: vertical ? (e.tallVia?.[1] ?? (to - from > 1 ? 'rt' : 't')) : (e.via?.[1] ?? 'l'),
           type: 'smoothstep',
           pathOptions: { borderRadius: 14 },
-          label: e.label,
+          label: e.step ? (e.label ? `${e.step} · ${e.label}` : e.step) : e.label,
           animated: live,
           className: `${e.dashed ? 'is-dashed ' : ''}${live ? 'is-live' : ''}${forward ? '' : ' is-back'}`,
           markerEnd: { type: MarkerType.ArrowClosed, width: 16, height: 16 },
+          markerStart: e.both ? { type: MarkerType.ArrowClosed, width: 16, height: 16 } : undefined,
           labelBgPadding: [6, 3] as [number, number],
           labelBgBorderRadius: 6,
         };
       }),
-    [flow, order, active, selected, vertical],
+    [flow, order, active, selected, vertical, byEdge],
   );
 
   const refit = useCallback(
@@ -216,9 +230,9 @@ function Canvas({ flow, title, height }: Props) {
 
   useEffect(() => {
     if (!playing) return;
-    const id = window.setInterval(() => setActive((a) => (a + 1) % order.length), 1700);
+    const id = window.setInterval(() => setActive((a) => (a + 1) % stops), 1700);
     return () => window.clearInterval(id);
-  }, [playing, order.length]);
+  }, [playing, stops]);
 
   useEffect(() => {
     if (!full) return;
@@ -233,10 +247,11 @@ function Canvas({ flow, title, height }: Props) {
 
   const step = () => {
     setPlaying(false);
-    setActive((a) => (a + 1) % order.length);
+    setActive((a) => (a + 1) % stops);
   };
 
-  const current = flow.nodes.find((n) => n.id === (active >= 0 ? order[active] : selected)) ?? null;
+  const titleOf = (id: string) => flow.nodes.find((n) => n.id === id)?.title ?? id;
+  const current = flow.nodes.find((n) => n.id === (active >= 0 && !byEdge ? order[active] : selected)) ?? null;
 
   return (
     <div ref={wrapper} className={`wf${full ? ' wf-full' : ''}${interactive ? ' is-interactive' : ''}`} style={{ ['--wf-height' as string]: `${height ?? 440}px` }}>
@@ -302,10 +317,17 @@ function Canvas({ flow, title, height }: Props) {
         )}
       </div>
       <div className="wf-detail" aria-live="polite">
-        {current ? (
+        {activeEdge ? (
           <>
             <strong>
-              {order.indexOf(current.id) + 1}. {current.title}
+              {activeEdge.step}. {titleOf(activeEdge.from)} {activeEdge.both ? '↔' : '→'} {titleOf(activeEdge.to)}
+            </strong>
+            <span>{activeEdge.detail}</span>
+          </>
+        ) : current ? (
+          <>
+            <strong>
+              {byEdge ? current.title : `${order.indexOf(current.id) + 1}. ${current.title}`}
             </strong>
             <span>{current.detail}</span>
           </>
@@ -319,6 +341,12 @@ function Canvas({ flow, title, height }: Props) {
             {n.title}: {n.detail}
           </li>
         ))}
+        {byEdge &&
+          flow.edges.map((e) => (
+            <li key={`${e.from}-${e.to}`}>
+              {e.step}. {titleOf(e.from)} to {titleOf(e.to)}: {e.detail}
+            </li>
+          ))}
       </ol>
     </div>
   );
