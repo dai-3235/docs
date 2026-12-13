@@ -51,10 +51,10 @@ The addendum asks for more than filtering. Each requirement and where it lands:
 | Detailed written internal documentation of every detection procedure, kept current | Each rule and list entry carries its purpose and owner; the rules API and list service are the record |
 | Changes authorised, tested and approved before production | Shadow evaluation and approval for rule sets and list versions; one-step rollback |
 | Access to detection parameters restricted | Rules and thresholds are never exposed outside the rules API and list service; writes are authenticated and audited |
-| Disclosure of GIVT removed, and SIVT at the campaign total level, with transaction detail on request | The batch pass writes disclosure totals; final verdicts keep the reason, rule and list version per event |
-| Retained documentation available to auditors | Final verdicts and list and rule versions kept for the audit period |
+| Disclosure of GIVT removed, and SIVT at the campaign total level, with transaction detail on request | The batch pass writes disclosure totals; the final status keeps the reason, rule and list version per event |
+| Retained documentation available to auditors | Final status and list and rule versions kept for the audit period |
 
-The 2024 interim memo adds that privacy rules are hard requirements, not obstacles to engineer around, and that measurement methods must be designed within them. In this design, counts keyed by user, IP and device expire within 24 hours of the last event they count, and flags within 24 hours of being set. Stored events and final verdicts follow the platform's retention policy.
+The 2024 interim memo adds that privacy rules are hard requirements, not obstacles to engineer around, and that measurement methods must be designed within them. In this design, counts keyed by user, IP and device expire within 24 hours of the last event they count, and flags within 24 hours of being set. Stored events and their final status follow the platform's retention policy.
 
 ## 4. TAG Certified Against Fraud
 

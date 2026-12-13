@@ -83,7 +83,7 @@ Notes on the shapes:
 - **The cap key is the user id, or the device id for logged-out traffic.** A request with neither skips caps.
 - **Candidate lists are bounded**, 500 campaigns per `checkCaps` (assumption), because a long script stalls every other key on its Redis shard.
 - **One result per event, in request order**, so a collector matches them by position and needs no event id in the reply.
-- **Four statuses, each with a different consequence.** `INVALID` is never billed and is reported as invalid traffic. `OVER_CAP` is real traffic that is not billed, and is not invalid traffic. `UNCHECKED` means the filter could not decide, so the post filter will. `reason` is the rule that fired, empty when the event is valid. The other pages call this status the event's verdict.
+- **Four statuses, each with a different consequence.** `INVALID` is never billed and is reported as invalid traffic. `OVER_CAP` is real traffic that is not billed, and is not invalid traffic. `UNCHECKED` means the filter could not decide, so the post filter will. `reason` is the rule that fired, empty when the event is valid.
 - **Campaign and ad are not in the request.** They are inside the signed impression token, so a client cannot change who pays. The site or app comes from the token too.
 - **`versions` is one string**, such as `rules=812;lists=4411`, stored with every event, so any result can be traced to the exact rules and lists behind it.
 
@@ -93,7 +93,7 @@ Topics are APIs too: their records are read by other teams and kept for audits. 
 
 | Topic | Key | Record | Producer | Consumers |
 | --- | --- | --- | --- | --- |
-| Labelled events | user | event fields, serve time, receive time, verdict, rule id, rule and list versions | Ingestion service | Flink, the S3 sink |
+| Labelled events | user | event fields, serve time, receive time, status, rule id, rule and list versions | Ingestion service | Flink, the S3 sink |
 | Auction log | impression id | campaign, price, auction value, runner-up, serve time | Ad servers | Flink (spend), the S3 sink (billing, disputes) |
 | Flags | dimension and key hash | class (general or sophisticated), rule id, score, expires at | Flink and Spark | Ad servers (general only), ingestion service |
 | Lists | kind | version manifest and chunks, approver, reason | List service | Ad servers, online filter |
@@ -126,7 +126,7 @@ Billing reads the PostgreSQL ledger that Spark writes, not an API. Advertisers a
 | Operation | Caller | Returns |
 | --- | --- | --- |
 | `GET /reports/ivt?campaign={id}&date={d}` | Advertisers, read from OLAP | Invalid traffic removed for the campaign: general invalid traffic by category, sophisticated invalid traffic as a campaign total, and later credits against the date |
-| `GET /verdicts/{eventId}` | Support, for disputes, read from S3 | The final verdict for one event, its reason, and the rule and list versions behind it |
+| `GET /events/{eventId}/status` | Support, for disputes, read from S3 | The final status of one event, its reason, and the rule and list versions behind it |
 | `GET /adjustments?account={id}&month={m}` | Advertisers and support, read from PostgreSQL | Credits for invalid traffic found after the month's invoice, against the original month |
 
 The disclosure levels follow the MRC addendum: general invalid traffic in detail, sophisticated invalid traffic only as a campaign total, so the report does not teach an attacker which signal caught them.

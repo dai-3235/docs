@@ -92,7 +92,7 @@ Every figure is one run on one laptop, and the laptop's efficiency cores made lo
 ## Checking that it works
 
 - **One pod.** Find its ceiling with production-shaped traffic: CPU and bytes allocated per event, p99 at 50% and 80% CPU, and throttled periods from the cgroup. Put the real numbers into step 4.
-- **Load.** Replay a peak hour at 1x and 2x against a staging copy. Filter p99 and the share of partial verdicts are the pass criteria.
+- **Load.** Replay a peak hour at 1x and 2x against a staging copy. Filter p99 and the share of partial results are the pass criteria.
 - **Concurrency.** A test that asserts no count or rule state is reachable from more than one writer thread, and a rule swap under full load.
 - **Failure drills.** Kill a Redis primary during an attack replay and measure what passes. Do a rolling restart at peak.
 

@@ -186,7 +186,7 @@ Authority rule: a Slack message from an allowlisted user carries the same author
 
 ## 5. Alternatives considered
 
-| Option | For | Against | Verdict |
+| Option | For | Against | Decision |
 | ------ | --- | ------- | ------- |
 | Polling (chosen) | No inbound exposure, no server, simple | Latency of the poll interval, constant small API load | Right for one user |
 | Slack Socket Mode | Push, lower latency, still outbound | Needs a long-lived websocket client, more code, app-level token | Good next step |
