@@ -30,7 +30,7 @@ The filter exists so that billing and reporting count only events a person plaus
 | --- | --- | --- |
 | Event collectors | A verdict on each event in the batch they send | Milliseconds, in the call |
 | Ad server | Whether to serve this request at all, and which candidate campaigns this user has reached the cap for | Microseconds in process, plus one call for caps |
-| Billing and reporting | The final billable set: invalid traffic removed and frequency caps applied exactly | Before billing closes |
+| Billing and reporting | The final billable set: invalid traffic removed and frequency caps applied exactly | Daily for spend; monthly for the invoice, with later findings as credits |
 | Advertisers and auditors | Invalid traffic totals, and how each kind was detected | With the campaign report |
 | Integrity analysts | Rule and list changes that go live without a deploy, and the counts behind a decision | Minutes |
 
@@ -46,7 +46,7 @@ The 600K figure is ad requests per second at peak, with events at about the same
 4. Count events per key (user, IP, device, ad) in short windows inside the call, and impressions per user and campaign against frequency caps.
 5. Count again from stored events: windows up to 24 hours, exact frequency caps, and sophisticated invalid traffic that needs more data than one call has.
 6. Feed post-filter findings back to the pre-bid and online filters, and update reference lists such as data centre IPs, within a minute.
-7. Produce the final billable set and the invalid traffic disclosures before billing closes.
+7. Finalise each day's billable set and the invalid traffic disclosures by the next morning, and turn anything found after the monthly invoice into a credit on the next one.
 
 ### Non-functional requirements
 
@@ -55,7 +55,7 @@ The 600K figure is ad requests per second at peak, with events at about the same
 | Throughput | 600K ad requests and about 600K events per second at peak, at no more than 50% CPU | The other half is for attack surges and a lost data centre |
 | Pre-bid latency | Microseconds for lists and flags; p99 under 10 ms for the cap check (target) | It spends from the ad server's own deadline |
 | Online verdict latency | p99 under 40 ms per batch (target) | The collector is holding the events |
-| Availability | 99.99% for the pre-bid and online filters, which fail open; the final batch pass done before billing close on 99.9% of days (targets) | Serving must never stop for filtering; billing must never close on provisional numbers |
+| Availability | 99.99% for the pre-bid and online filters, which fail open; the final batch pass done by its daily deadline on 99.9% of days (targets) | Serving must never stop for filtering; the invoice must never be cut from provisional numbers |
 | Online independence | No queue, database or remote store on the verdict path | A slow dependency must never slow the call |
 | Feedback delay | A post-filter flag or a list change enforced pre-bid and online within 1 minute (target) | Attacks shift faster than batch jobs run |
 | Billing accuracy | No invalid or over-cap event billed; no valid event dropped because of a duplicate | Both are billing errors |
@@ -77,7 +77,7 @@ flowchart LR
   ON -- "verdicts" --> EC
   EC --> ES["Stored events<br/>Kafka, then the event store"]
   ES --> ST["Post filter, streaming<br/>minutes behind"]
-  ES --> BA["Post filter, batch<br/>before billing close"]
+  ES --> BA["Post filter, batch<br/>finalises daily spend"]
   BA --> BI["Billing and reporting"]
   ST --> FB["Feedback: flags and capped pairs"]
   BA --> FB

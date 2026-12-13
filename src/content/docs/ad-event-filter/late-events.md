@@ -84,7 +84,7 @@ The design, layer by layer:
 | Online | Count by serve time. The bucket ring drops anything older than its window, so a 2-hour-old event never inflates the current burst. A late impression counts toward a cap only if its serve time is inside the cap window |
 | Streaming | Windows on serve time with a grace period (10 minutes, assumption). Anything later skips the streaming counts and is left to the batch. Time comes from the event, not from arrival, so catch-up makes no false bursts |
 | Batch | Input partitioned by receive hour, so a finished hour of input is never rewritten. Verdicts computed by serve date. Day D's final pass waits a margin (2 hours, assumption) and takes everything received by then with a serve time in D |
-| After the final pass | Late events for day D go into a late ledger. The next pass judges them as adjustments to D, booked into the next billing period. A closed invoice is never rewritten |
+| After the final pass | Late events for day D go into a late ledger. The next pass judges them as adjustments to D. Before the month's invoice they simply change D's spend; after it, they become a credit on the next invoice, against the original month, as Google does with invalid activity credits. A closed invoice is never rewritten |
 
 ### Final verdicts never change
 

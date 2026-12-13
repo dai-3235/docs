@@ -25,7 +25,7 @@ flowchart LR
 
 | | Streaming job | Batch pass |
 | --- | --- | --- |
-| Purpose | Find keys over long-window thresholds, and capped user and campaign pairs, fast enough to stop them online | Decide every event's final verdict, exactly, before billing closes |
+| Purpose | Find keys over long-window thresholds, and capped user and campaign pairs, fast enough to stop them online | Decide every event's final verdict, exactly, and finalise each day's spend |
 | Reads | The labelled events topic, seconds behind | The event store: hourly partitions, plus the previous day for 24-hour windows |
 | Exactness | At least once; a duplicate can flag a key slightly early | Exact: distinct event ids, ordered by serve time and event id |
 | Output | Flags and capped pairs, to the [feedback loop](../feedback-and-lists/) | Final verdicts, invalid traffic disclosures, and findings for the feedback loop |
@@ -58,7 +58,16 @@ Each pass runs the same steps over its hours:
 5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by serve time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
 6. **Write final verdicts**, one row per event with its reason and the rule and list versions, and the disclosure totals.
 
-The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and before billing closes. Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
+The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and finalises the day's spend (by 06:00 the next day, target). Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
+
+### How billing actually closes
+
+Ads billing runs on two clocks, and neither is a daily close:
+
+- **Charging is continuous, on provisional spend.** Meta, for example, charges a card each time spend reaches a billing threshold, and again on the monthly bill date for the rest. Those charges are taken from spend that is not final yet.
+- **The invoice is the close.** Advertisers on invoicing get one invoice a month; Meta's are due 30 days after issue.
+
+Google describes how invalid traffic fits around that close, and this design follows it: invalid traffic found before the month ends is removed from billing and reports, so nothing needs refunding; invalid traffic found after the month's invoice comes back as an invalid activity credit in the next billing cycle, listed against the original month. So the daily final pass is a deadline for clean daily spend, the monthly invoice is the hard close, and the late ledger turns into credits on the next invoice.
 
 Steps 2 to 4 run before step 5, so only valid impressions count toward a cap. A flag-based online rejection is not taken on trust either: the batch judges every event again from its own fields, so a false online flag costs revenue online but not in the final billable set.
 
@@ -92,8 +101,8 @@ Partitions are the one thing sized up front. Adding partitions to the labelled e
 | Streaming job falls behind | Flags arrive late; attacks run longer online | Alert on lag in minutes against the feedback target. Billing is not affected |
 | Catch-up false positives | A backlog drained in seconds looks like a burst | Count by serve time only |
 | Rebalance storms | Each deploy moves tasks and stalls flags | Static membership, cooperative assignor, standbys |
-| Final pass late for billing close | Billing would close on provisional numbers | Alert on the pass's start and progress against the close time; size for the worst day, not the average |
-| A bad list version | The batch removes real traffic in bulk | Final verdicts keep the list version, so a rerun with the fixed list restores them before billing closes |
+| Final pass late | Threshold charges and reports run on provisional numbers for longer; near month end, the invoice is at risk | Alert on the pass's start and progress against its deadline; size for the worst day, not the average |
+| A bad list version | The batch removes real traffic in bulk | Final verdicts keep the list version, so a rerun with the fixed list restores them; after the invoice, they come back as a credit |
 
 ## 7. Limits
 
@@ -104,7 +113,7 @@ Partitions are the one thing sized up front. Adding partitions to the labelled e
 ## Open questions
 
 - Are labelled events already keyed by user in Kafka? If not, the streaming job repartitions them by user first, which adds a topic and some lag.
-- Which event store did the batch read from, and when does billing close?
+- Which event store did the batch read from? Is the invoice monthly, and how many days into the next month is it cut?
 - Which sophisticated patterns matter most for this traffic? Section 3 lists common ones, not a decided set.
 
 ## What to do on Monday
@@ -116,4 +125,8 @@ Join a day of online verdicts to the final ones and count the four kinds of diff
 - Kafka Streams, architecture and state stores: https://kafka.apache.org/44/streams/architecture/
 - Kafka, consumer configs (`group.instance.id`, `partition.assignment.strategy`): https://kafka.apache.org/44/configuration/consumer-configs/
 - Netflix, Netflix's Distributed Counter Abstraction (rejected designs for durable counts): https://netflixtechblog.com/netflixs-distributed-counter-abstraction-8d0c45eb66b2
+- Google Ads Help, About invalid traffic (removed before the month ends, credited after): https://support.google.com/google-ads/answer/11182074
+- Google Ads Help, Late invalid traffic credits invoice display settings: https://support.google.com/google-ads/answer/15694132
+- Meta Business Help, When you'll pay for ads (billing threshold, monthly bill date): https://www.facebook.com/business/help/105373712886516
+- Meta Business Help, About monthly invoicing: https://www.facebook.com/business/help/2086865811541431
 - MRC, Invalid Traffic Detection and Filtration Standards Addendum (June 2020), SIVT removed downstream: https://mediaratingcouncil.org/sites/default/files/Standards/IVT%20Addendum%20Update%20062520.pdf
