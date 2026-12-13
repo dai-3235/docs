@@ -57,7 +57,7 @@ The pre-bid filter costs the ad server microseconds, plus one `checkCaps` call w
 | Feedback loop | 99% of flags and list changes enforced within 1 minute | The fast filters run on the last version: stale, not down |
 | Streaming post filter | Lag p99 under 2 minutes | Flags arrive late; billing is unaffected |
 | Batch, hourly provisional | Done within 30 minutes of the hour's end | Reports wait |
-| Batch, final daily | Done before billing closes on 99.9% of days | The one offline miss that costs money; alert on its progress, not only its failure |
+| Batch, final daily | Each day's spend final by 06:00 the next day on 99.9% of days | Charges and reports run on provisional numbers longer; at month end it delays the invoice. Alert on its progress, not only its failure |
 | Analytics dashboards | Data fresh within 1 hour; p95 query under 2 s on pre-aggregated tables; 99.9% available | Dashboards go stale; nothing else is touched |
 | ML services | Training data daily and correct as of each event, labelled by final verdicts with their rule and list versions; online features pushed like flags and read in memory | A model scores on stale features, never on a remote call |
 
@@ -90,7 +90,7 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 | A sudden change in the invalid traffic rate, by rule, source or data centre | A drop usually means a filter broke; a spike, an attack or a bad list. Alert on change, not level |
 | Age of the list and flag versions in any pod | A feed has silently stopped |
 | Streaming lag beyond the feedback target | Attacks run longer than they should |
-| Final batch pass at risk of missing billing close | Billing would close on provisional numbers |
+| Final batch pass at risk of missing its daily deadline, above all at month end | The monthly invoice would be cut from provisional numbers |
 | Event counts that do not reconcile between stages: collector, Kafka, store, batch | Lost events are lost money |
 
 ### Watch daily
@@ -110,7 +110,7 @@ Every verdict carries its rule and list versions, so any number on a dashboard c
 
 ## Open questions
 
-- When does billing close, which sets the final pass's deadline?
+- Is the invoice monthly, and how many days into the next month is it cut? That sets the month-end deadline; the daily one is a target.
 
 ## What to do on Monday
 
