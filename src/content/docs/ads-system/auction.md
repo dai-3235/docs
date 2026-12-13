@@ -1,7 +1,7 @@
 ---
 title: "Bidding and the auction: who wins and what they pay"
 description: "How advertisers bid in a social feed ads system, how the platform bids for them, who wins the feed's ad slots, what each winner pays, and how the price reaches billing."
-draft: true
+draft: false
 sidebar:
   label: Bidding and auction
   order: 4
@@ -9,13 +9,9 @@ sidebar:
 
 The auction is the smallest piece of code in the ad request and the one with the most consequences. It takes the ranked candidates, decides which fill this feed load's slots, and sets what each winner pays. Every advertiser's cost, and the platform's revenue, comes out of these few microseconds.
 
-## Owner points
-
-- ads bidding
-
 ## 1. How advertisers bid
 
-Proposal. Most advertisers do not bid per auction. They set a goal and a budget, and the platform bids for them.
+Most advertisers do not bid per auction. They set a goal and a budget, and the platform bids for them.
 
 | Strategy | Advertiser sets | The platform bids |
 | --- | --- | --- |
@@ -28,7 +24,7 @@ For the automatic strategies, the bid in each auction is computed: the value of 
 
 ## 2. Who wins
 
-Proposal. Rank candidates by total value:
+Rank candidates by total value:
 
 > value = bid × predicted chance of the paid-for action + quality adjustment
 

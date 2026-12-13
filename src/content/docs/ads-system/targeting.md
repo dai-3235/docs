@@ -1,7 +1,7 @@
 ---
 title: "Targeting and retrieval: from millions of ads to a few thousand"
 description: "How an ads system decides which of millions of live ads may reach a person, and finds a few thousand good candidates in about 10 milliseconds."
-draft: true
+draft: false
 sidebar:
   label: Targeting and retrieval
   order: 2
@@ -9,14 +9,9 @@ sidebar:
 
 An advertiser says who an ad is for. Retrieval turns that around: given one person on one feed load, which of millions of live ads may they see, and which few thousand are worth ranking? It has about 10 ms, and it must never show an ad to someone the advertiser excluded or the policy forbids. The [overview](../overview/) shows where it sits in the request.
 
-## Owner points
-
-- ads targeting
-- ads selection
-
 ## 1. What an advertiser can target
 
-Proposal. The usual kinds, each becoming one or more attributes of the person or the request:
+The usual kinds, each becoming one or more attributes of the person or the request:
 
 | Kind | Examples | Where the person's side comes from |
 | --- | --- | --- |

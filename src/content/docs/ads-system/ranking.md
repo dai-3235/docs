@@ -1,7 +1,7 @@
 ---
 title: "Ranking: predicting what each ad is worth to this person"
 description: "How an ads system predicts the chance a person acts on each candidate ad, keeps those predictions calibrated, and turns them into a value the auction can compare."
-draft: true
+draft: false
 sidebar:
   label: Ranking
   order: 3
@@ -9,13 +9,7 @@ sidebar:
 
 Retrieval hands over a few thousand ads this person may see. Ranking decides which are worth the slot. It predicts how likely this person is to take the action each advertiser pays for, and the [auction](../auction/) multiplies that prediction by the bid. That multiplication is the whole reason ranking is harder in ads than in a content feed: the prediction is not just an order, it is a price.
 
-## Owner points
-
-- how the ads ranking working
-
 ## 1. What is predicted
-
-Proposal.
 
 | Prediction | Meaning | Used when the advertiser optimises for |
 | --- | --- | --- |

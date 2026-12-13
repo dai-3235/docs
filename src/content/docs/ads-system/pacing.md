@@ -1,7 +1,7 @@
 ---
 title: "Budget pacing: spending a daily budget evenly across three data centres"
 description: "How an ads system spends each campaign's daily budget smoothly across the day and three data centres, with a fast spend signal, a stable controller and bounded overspend."
-draft: true
+draft: false
 sidebar:
   label: Pacing
   order: 5
@@ -9,13 +9,7 @@ sidebar:
 
 An advertiser with a daily budget wants it spent across the whole day, on the best opportunities, and not a cent more than agreed. Left alone, a good ad spends its whole budget in the first hours and misses the evening. Pacing is the control loop that prevents that. It looks simple and is where most of the system's distributed-systems problems meet: a delayed signal, a global budget spent locally in three data centres, and money already committed that has not been counted yet.
 
-## Owner points
-
-- as well as the ads pacing
-
 ## 1. What pacing promises
-
-Proposal.
 
 - **Smooth.** Spend tracks the day's opportunity, not the clock: more in the evening if that is when the valuable traffic is.
 - **Efficient.** Within the budget, win the cheapest results, not the first ones.
@@ -70,7 +64,7 @@ Pacing steers on committed spend, which is seconds fresher. As the remaining bud
 
 The budget is global; spend happens in three data centres, and a user's traffic mostly stays in one. Synchronising every spend across data centres on the serving path is out of the question.
 
-Proposal: **budget leases.**
+The design: **budget leases.**
 
 1. A global coordinator splits each campaign's remaining daily budget into leases, one per data centre, in proportion to that data centre's forecast traffic for the campaign, keeping a reserve back.
 2. Each data centre paces against its own lease, with its own controller, entirely locally.

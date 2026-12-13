@@ -80,6 +80,7 @@ export default defineConfig({
         { label: 'Start', link: '/' },
         { label: 'slack-relay', items: [{ autogenerate: { directory: 'slack-relay' } }] },
         { label: 'Ad event filter', items: [{ autogenerate: { directory: 'ad-event-filter' } }] },
+        { label: 'Ads system', items: [{ autogenerate: { directory: 'ads-system' } }] },
         { label: 'Blog', link: '/blog/' },
       ],
     }),

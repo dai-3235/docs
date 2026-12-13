@@ -1,7 +1,7 @@
 ---
 title: "Ads system end to end: overview"
 description: "An end-to-end ads system for a social media feed at 600K ad requests per second: targeting, ranking, the auction and pacing, and how they meet the event filter."
-draft: true
+draft: false
 sidebar:
   label: Overview
   order: 1
@@ -17,14 +17,7 @@ Every time someone scrolls a social feed, the feed asks the ads system for a few
 | [Bidding and the auction](../auction/) | How advertisers bid, who wins the slots, and what they pay |
 | [Budget pacing](../pacing/) | Spending each daily budget evenly, across three data centres, without overspending |
 
-## Owner points
-
-- i think we also need to think about how the ads ranking working, ads bidding, ads selection, ads targeting , as well as the ads pacing .
-- i think we should create a new post to walk through the end to end ads system in social media platform.
-
 ## 1. The request journey
-
-Proposal.
 
 ```mermaid
 sequenceDiagram
@@ -63,7 +56,7 @@ The numbers are placeholders. What matters is the shape: the heavy model sees a 
 
 ## 3. The latency budget
 
-Proposal: the ad server answers the feed service within 100 ms at p99 (target). The feed renders without ads if it does not, so a late answer is lost revenue, not an error.
+The ad server answers the feed service within 100 ms at p99 (target). The feed renders without ads if it does not, so a late answer is lost revenue, not an error.
 
 | Step | p99 budget |
 | --- | --- |
