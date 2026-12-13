@@ -13,7 +13,7 @@ This is a reading of public documents for design purposes, not legal or audit ad
 
 ## 1. Two kinds of invalid traffic
 
-The MRC addendum splits invalid traffic in two, and the split maps almost exactly onto the two filters.
+The MRC addendum splits invalid traffic in two, and the split maps almost exactly onto the fast filters and the post filter.
 
 | | General invalid traffic (GIVT) | Sophisticated invalid traffic (SIVT) |
 | --- | --- | --- |
@@ -21,11 +21,11 @@ The MRC addendum splits invalid traffic in two, and the split maps almost exactl
 | Examples in the addendum | Known invalid data centre traffic; bots, spiders and crawlers; non-browser user agents; pre-fetch and pre-render traffic; invalid placements such as 0x0 and 1x1 ads; sessions that cannot render | Automated browsing from dedicated or hijacked devices, incentivised human activity, and other activity that hides as real users |
 | When it must go | Removed from monetised counts; techniques may run at any point before reporting and monetisation | May be removed downstream, later than detection; it may not be feasible in real time |
 | Reported as | Totals of GIVT removed | Segregated in reporting, disclosed at the campaign total level |
-| In this design | [Online filter](../online-filter/) steps 1 to 3, repeated with the newest lists by the [post filter](../post-filter/) | The post filter's batch pass |
+| In this design | The [pre-bid filter and the online event filter](../online-filter/), repeated with the newest lists by the [post filter](../post-filter/) | The post filter's batch pass |
 
 Two details in the addendum change the design directly:
 
-- **GIVT must be kept out of frequency capping.** The addendum lists frequency capping among the processes general invalid traffic should be excluded from where possible. That is why both filters check caps only after the general checks: a data centre impression must not use up a real user's cap.
+- **GIVT must be kept out of frequency capping.** The addendum lists frequency capping among the processes general invalid traffic should be excluded from where possible. That is why every filter checks caps only after the general checks: a data centre impression must not use up a real user's cap.
 - **Up-front blocking is not required, and it gives detection away.** The addendum warns that refusing traffic up front tends to tell the source what was detected, and that removal after the fact is less visible to it. That is why sophisticated findings are applied silently, as "not billable", and only confirmed general invalid traffic is refused before an ad is served ([feedback loop](../feedback-and-lists/)).
 
 ## 2. The lists the rules expect
