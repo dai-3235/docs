@@ -79,12 +79,12 @@ The counting service does the same for capped pairs, keeping only the users it o
 
 | Problem | What the design does |
 | --- | --- |
-| A flag expires, the bot resumes, gets flagged again, repeats | Each repeat flag on the same key doubles its expiry, up to a cap |
+| A flag expires, the bot resumes, gets flagged again, repeats | Each repeat flag on the same key doubles its expiry, up to 24 hours |
 | A botnet floods the flag set | Cap the flag set per pod, keep the highest-scoring keys, alert well before the cap |
 | A duplicate in the stream flags a key early | Flags expire; the batch pass judges every event again, so a false flag costs serving, not billing |
 | Sophisticated detection is reverse-engineered | Findings that would reveal how they were found are applied silently: the event is accepted and not billed, rather than blocked before the ad is served |
 
-The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online verdict is invisible to the traffic source; a pre-bid refusal is not. So a finding from sophisticated detection goes to the verdict, and only confirmed general invalid traffic goes to the pre-bid check.
+The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online verdict is invisible to the traffic source; a pre-bid refusal is not. So every flag carries a class, general or sophisticated. `filterEvents` uses both; `checkRequest` uses only general flags.
 
 ## 6. The API
 

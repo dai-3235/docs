@@ -79,7 +79,6 @@ export default defineConfig({
       sidebar: [
         { label: 'Start', link: '/' },
         { label: 'slack-relay', items: [{ autogenerate: { directory: 'slack-relay' } }] },
-        { label: 'Ad event filter', items: [{ autogenerate: { directory: 'ad-event-filter' } }] },
         { label: 'Blog', link: '/blog/' },
       ],
     }),

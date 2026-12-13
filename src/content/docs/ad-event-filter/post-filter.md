@@ -20,7 +20,7 @@ Proposal.
 
 ```mermaid
 flowchart LR
-  EC["Event collectors"] --> K["Labelled events<br/>Kafka, keyed by user"]
+  EC["Event collectors"] --> K["Labelled events<br/>Kafka, keyed by user (assumption)"]
   K --> ST["Streaming job<br/>Kafka Streams"]
   K --> SK["Sink"] --> ES["Event store<br/>columnar files, by hour"]
   ES --> BA["Batch pass<br/>Spark"]
@@ -61,7 +61,7 @@ Each pass runs the same steps over its hours:
 2. **General invalid traffic again**, with the newest lists. An IP range added to the data centre list at noon also removes the morning's events from that range. Each removal records the list version that caught it.
 3. **Long-window counts**, exact, up to 24 hours, by user, IP, device and ad. The previous day's last 24 hours come from a small carry-over table, not a rescan.
 4. **Sophisticated invalid traffic.** Patterns no single call can see: many users on one device, one user hopping between distant locations in minutes, clicks without a preceding impression, click timing too regular for a person, installs from device farms. These are models and joins over the whole day, which is why they live here.
-5. **Frequency caps, exactly.** For each user and campaign, order the valid impressions by server time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
+5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by server time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
 6. **Write final verdicts**, one row per event with its reason and the rule and list versions, and the disclosure totals.
 
 The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and before billing closes. Its verdicts replace the online ones for billing.
@@ -106,6 +106,12 @@ Partitions are the one thing sized up front. Adding partitions to the labelled e
 - Sophisticated invalid traffic found in the final pass was served online all day. The feedback loop shortens the next attack, not this one.
 - The streaming job's flags can be early after duplicates, and they expire rather than being reviewed one by one.
 - The carry-over table makes the 24-hour window depend on the previous day's pass finishing.
+
+## Open questions
+
+- Are labelled events already keyed by user in Kafka? If not, the streaming job repartitions them by user first, which adds a topic and some lag.
+- Which event store did the batch read from, and when does billing close?
+- Which sophisticated patterns matter most for this traffic? Section 3 lists common ones, not a decided set.
 
 ## What to do on Monday
 

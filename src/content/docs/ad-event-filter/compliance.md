@@ -58,11 +58,11 @@ The addendum asks for more than filtering. Each requirement and where it lands:
 | Disclosure of GIVT removed, and SIVT at the campaign total level, with transaction detail on request | The batch pass writes disclosure totals; final verdicts keep the reason, rule and list version per event |
 | Retained documentation available to auditors | Final verdicts and list and rule versions kept for the audit period |
 
-The 2024 interim memo adds that privacy rules are hard requirements, not obstacles to engineer around, and that measurement methods must be designed within them. In this design the counts and flags keyed by user, IP and device expire within 24 hours of the last event they count.
+The 2024 interim memo adds that privacy rules are hard requirements, not obstacles to engineer around, and that measurement methods must be designed within them. In this design, counts keyed by user, IP and device expire within 24 hours of the last event they count, and flags within 24 hours of being set. Stored events and final verdicts follow the platform's retention policy.
 
 ## 4. TAG Certified Against Fraud
 
-TAG's program certifies companies that follow its anti-fraud guidelines. Among its requirements, monetisable transactions must be filtered for invalid traffic, and using TAG's Data Center IP list is part of the program. For this design that means the online and post filters are what a certification would examine, and the list service is where the TAG list comes in.
+TAG's program certifies companies that follow its anti-fraud guidelines, and its Data Center IP list is a requirement of the program. TAG's page describes, for publishers, filtering all monetisable transactions for invalid traffic by a qualified third party, which a publisher can also meet through a certified supply-side platform. Whether an in-house filter like this one counts toward certification is a question for TAG's full guidelines, not this page. Either way, the list service is where the TAG list comes in.
 
 ## 5. What is not covered
 

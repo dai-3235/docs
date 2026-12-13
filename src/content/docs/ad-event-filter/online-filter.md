@@ -89,6 +89,8 @@ Proposal. A frequency cap says a user sees a campaign at most N times in a windo
 - **Remember the last N, not a bucket ring.** For each user and campaign, the shard keeps the times of the last N impressions, where N is the cap. Any window up to 24 hours is then answered by counting how many of those fall inside it. Most pairs see one or two impressions a day, so most entries are tiny.
 - **Valid impressions only.** The cap is checked only for events that passed steps 1 to 3, so general invalid traffic never uses up a real user's cap, which the MRC rules require. When a count rule in step 5 then rejects an event whose cap slot was already taken, the filter puts a release in its next call to that owner.
 - **Cap settings.** Each campaign's cap and window arrive on the background subscription, like rules.
+- **Logged-out traffic.** Never key a cap on an empty user id: every logged-out impression would land on one "unknown" user, one shard, and make it the hottest key in the system. Key logged-out traffic by device, and skip the cap when there is neither.
+- **Before serving, too.** The ad server's `checkRequest` carries the candidate campaigns. The filter routes them to the user's counting owner, which answers which are at their cap from the same state, read-only. The ad server never puts one campaign in two slots of the same request. An impression still reaches the counter seconds after its serve, so a campaign can be served once more inside that gap; the impression check and the post filter keep it out of billing.
 
 Memory, with assumed counts to replace by measurement:
 
@@ -136,6 +138,7 @@ Virtual threads don't change this picture. They make blocking code cheap to run 
 | Counting instance restarts | Bursts and caps for its keys reset | Accepted: short windows refill in 10 minutes, capped pairs come back from the feedback loop, and the post filter catches the rest |
 | Background feed stalls | Lists and flags stop updating | Keep answering from the last versions; alert on the age of each version, not on the feed's errors |
 | Retry storms from collectors | A slow filter gets retried and gets slower | Finagle retry budgets on the collectors; a concurrency limit on the filter so overload is rejected at once with a nack |
+| Logged-out traffic on caps | One counting shard pegged by user "unknown" | Key by device when there is no user; skip caps when there is neither |
 | A whole batch fails | A decode error or a rule that throws | Return "unevaluated" for the affected events, never an error. The post filter judges them |
 | A table grows under load | Calls to one counting shard stall for tens of milliseconds | Pre-size each shard for its active keys and evict by generation: two tables, the older dropped every 10 minutes. The prototype's p99 spikes all came from a resize |
 
@@ -146,7 +149,7 @@ Finagle defaults that matter here, from its docs: a client's request timeout is 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
 | `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag, rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
-| `checkRequest` (Thrift) | Ad server to filter | user, IP, device | verdict and reason | Yes |
+| `checkRequest` (Thrift) | Ad server to filter | user, IP, device, candidate campaigns | verdict and reason, and the campaigns at their cap | Yes |
 | `countAndCheck` (Thrift) | Filter to counting service | increments, cap checks and releases for one owner | short-window counts and over-cap answers | No; the filter does not retry it |
 
 ## 8. Limits
@@ -154,6 +157,13 @@ Finagle defaults that matter here, from its docs: a client's request timeout is 
 - A burst on keys owned by a restarting counting instance passes for up to 10 minutes. The post filter still removes it before billing.
 - Online cap answers can be wrong in both directions after retries and restarts. Billing never relies on them.
 - Lists and flags are at most a minute old. Anything newer is the post filter's to catch.
+- A capped campaign can be served once more in the seconds between a serve and its impression, and when a cap check fails open. Billing is unaffected.
+
+## Open questions
+
+- Which dimensions need short-window counts inside the call? The draft assumes user and IP.
+- Is 10 minutes the right boundary between online short windows and the post filter's long ones?
+- When the cap check misses its deadline, the ad server serves anyway, as drafted. Must some campaigns fail closed instead?
 
 ## What to do on Monday
 
