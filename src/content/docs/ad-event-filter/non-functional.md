@@ -11,7 +11,7 @@ The other pages design the parts. This one sets what they must deliver together,
 
 ## 1. Scale: 600K ad requests per second
 
-The peak is 600,000 ad requests per second. Events per request depend on fill rate and slots; this page assumes about one impression per served request plus a few percent clicks, so about 600,000 events per second as well.
+The peak is 600,000 ad requests per second, with events at about the same rate: roughly one impression per served request plus a few percent clicks.
 
 | Tier | Load at peak | What it means |
 | --- | --- | --- |
@@ -110,7 +110,6 @@ Every verdict carries its rule and list versions, so any number on a dashboard c
 
 ## Open questions
 
-- Is 600K the ad request rate with events at about the same rate, as assumed here, or are the two different?
 - How many data centres, and does a user's traffic stay in one?
 - When does billing close, which sets the final pass's deadline?
 
