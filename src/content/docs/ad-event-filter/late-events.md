@@ -4,7 +4,7 @@ description: "How the ad event filter identifies each event, removes duplicates 
 draft: false
 sidebar:
   label: Late events and dedupe
-  order: 5
+  order: 6
 ---
 
 Late events and duplicates are one problem seen twice. Both come down to two questions: what is this event's identity, and what is its time? Get those right and the algorithms are simple. Get them wrong and no algorithm saves you. This page covers both, across the [online filter](../online-filter/) and the [post filter](../post-filter/).

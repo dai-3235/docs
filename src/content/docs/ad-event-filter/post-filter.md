@@ -4,7 +4,7 @@ description: "The offline half of the ad event filter: a streaming job that feed
 draft: false
 sidebar:
   label: Post filter
-  order: 4
+  order: 5
 ---
 
 The [online filter](../online-filter/) decides in milliseconds from one batch, and it is allowed to be a little wrong. The post filter decides again from every stored event, with hindsight, and it is not. Its batch pass produces the set billing charges for. Its streaming job feeds what it learns back to the online filter within minutes.

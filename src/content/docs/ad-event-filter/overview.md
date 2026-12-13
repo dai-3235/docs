@@ -14,6 +14,7 @@ It is a design with labelled targets and assumptions, not a report on a running 
 | Page | What it covers |
 | --- | --- |
 | Overview (this page) | Requirements, the parts and how they fit, what they share |
+| [API design](../api-design/) | Every interface: hot-path Thrift calls, topic contracts, rules and list admin APIs, reporting APIs |
 | [Online filter](../online-filter/) | The pre-bid filter in the ad server, and a verdict on every event before it reaches the queue: lists, rules, short-window counts and frequency caps |
 | [Tuning one pod](../one-pod/) | Kubernetes, Linux threads, the JVM and Finagle, from one pod to a measured pod count |
 | [Post filter](../post-filter/) | Counting again from stored events: 24-hour windows, exact frequency caps, sophisticated invalid traffic, the final billable set |
@@ -120,7 +121,20 @@ The split is also what the MRC rules expect: general invalid traffic removed bef
 
 There are two clocks, and neither is the client's, which an attacker controls. Serve time, signed into the impression id by the ad server, places an event in its windows and its day. Receive time, set by the collector, says how late it arrived. [Late events and dedupe](../late-events/) explains both.
 
-## 6. How this compares
+## 6. The API at a glance
+
+| Operation | Caller to callee | Deadline (target) | Safe to repeat |
+| --- | --- | --- | --- |
+| `PrebidFilter.check` | Ad server, in process | Microseconds | Yes |
+| `checkCaps` | Ad server to counting service | 5 ms, fails open | Yes; read-only |
+| `filterEvents` | Collector to online filter | 40 ms p99 | Yes; the post filter counts distinct events |
+| `countAndCheck` | Online filter to counting service | 5 ms | No; never retried |
+| Rules and list admin | Analysts, over HTTP | Seconds | Yes, by version |
+| Invalid traffic reports and verdict lookups | Advertisers and support, over HTTP | Seconds | Yes |
+
+[API design](../api-design/) has the full contracts, the topic schemas and the retry rules.
+
+## 7. How this compares
 
 Published systems that count at scale. The "What it does" column uses only what each source states; the last two columns are this design's reading of it.
 

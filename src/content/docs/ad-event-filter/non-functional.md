@@ -4,7 +4,7 @@ description: "How the ad event filter meets 600K ad requests per second and a 40
 draft: false
 sidebar:
   label: Non-functional requirements
-  order: 8
+  order: 9
 ---
 
 The other pages design the parts. This one sets what they must deliver together, and how: the load, the latency budget, the promise each part makes, what happens when a data centre goes down, and the few metrics that should wake someone up. Every figure is a target or an assumption to replace with measurement.
