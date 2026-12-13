@@ -303,6 +303,13 @@ a {
   white-space: nowrap;
 }
 
+@media (max-width: 30rem) {
+  .post-list li a {
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+  }
+}
+
 .article {
   max-width: 44rem;
   margin: 0 auto;
