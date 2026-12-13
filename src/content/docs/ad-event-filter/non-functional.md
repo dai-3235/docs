@@ -65,13 +65,13 @@ The rule underneath: an online target never depends on an offline system. Dashbo
 
 ## 4. Failover: losing a data centre
 
-Replicate decisions and data. Do not replicate hot state.
+There are 3 data centres, and a user's traffic mostly stays in one. Replicate decisions and data. Do not replicate hot state.
 
 | Part | Normally | With one data centre down | What it costs |
 | --- | --- | --- | --- |
-| Pre-bid and online filters | Active in every data centre, serving local traffic | Geographic routing moves the traffic to the others | Headroom: with 3 data centres, each carries a third of the peak and is sized for half |
+| Pre-bid and online filters | Active in every data centre, serving local traffic | Geographic routing moves the traffic to the others | Headroom only. The pods in section 1 are sized at 50% CPU for the whole peak, about a third in each of the 3 data centres. Lose one and the other two run the peak at about 75% CPU: the outage fits, but an attack during it eats the last margin |
 | Rules, lists, flags | Mirrored to every data centre | Already there | Small |
-| Counting state | Local to each data centre; a user's traffic usually stays in one | Moved users start from zero. Bursts slip for up to 10 minutes; caps undercount until capped pairs return through the feedback loop | Nothing, by accepting it. Synchronising counts across data centres would add a cross-region round trip to every call, and the post filter keeps billing exact anyway |
+| Counting state | Local to each data centre; a user's traffic mostly stays in one | Moved users start from zero. Bursts slip for up to 10 minutes; caps undercount until capped pairs return through the feedback loop | Nothing, by accepting it. Synchronising counts across data centres would add a cross-region round trip to every call, and the post filter keeps billing exact anyway |
 | Event pipeline | Local Kafka, three replicas across zones, mirrored to the central region | At most the last seconds not yet mirrored are lost. SDK resends to another data centre are safe, because signed ids and deduplication remove the copies ([late events and dedupe](../late-events/)) | Transfer of about 600K × 300 bytes, 180 MB a second or 15 TB a day (assumption); most of it is needed for central processing anyway |
 | Post filter | One primary region; the event store replicated to a second | The batch reruns in the second region. Streaming either runs a warm standby or falls back to hourly batch flags | A warm standby doubles streaming compute; falling back is free but slows the feedback loop |
 
@@ -110,7 +110,6 @@ Every verdict carries its rule and list versions, so any number on a dashboard c
 
 ## Open questions
 
-- How many data centres, and does a user's traffic stay in one?
 - When does billing close, which sets the final pass's deadline?
 
 ## What to do on Monday
