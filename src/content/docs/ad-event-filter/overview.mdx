@@ -179,6 +179,44 @@ Published systems that count at scale. The "What it does" column uses only what 
 
 None of them puts an exact, globally consistent count on the request path. They count locally and accept a small error, or count durably and accept delay. This design does both, and lets the durable side correct the fast one.
 
+## 8. Additional discussion points
+
+### Hot partitions in Kafka
+
+The labelled events topic is keyed by user, so one very busy key, usually a bot, sends all its events to one partition. That partition's broker and the Flink subtask reading it fall behind while the rest are idle, and the lag the alert sees is the lag of the worst partition.
+
+The usual answer is key salting: write a hot key as `user#0` to `user#7` so its events spread over eight partitions. It works, and it costs exactly the property this design keys by user for. Copies of one event may then land on different partitions and escape the streaming dedupe, and a per-user count needs a second step that sums the salted parts. So I'd salt narrowly:
+
+1. **Take the attackers out first.** Events the online filter already judged invalid are skipped by the streaming counts anyway. Write them to a topic of their own, which goes to S3 for billing and audit but not to Flink. The hottest keys are nearly always in it, so most hot-partition load disappears without salting anything.
+2. **Salt by event id, not at random.** The salt is a hash of the event id mod 8, so every copy of one event still lands on the same partition and the Bloom filters still catch it.
+3. **Salt only keys over a rate threshold**, from a list the ingestion service holds like any other list, and sum the salted parts in Flink after the window. Keys below the threshold keep their single partition.
+4. **Watch bytes in per partition, and consumer lag per partition**, not the topic average, so a hot partition shows before it becomes a backlog.
+
+### Lambda vs Kappa architecture
+
+This design is a Lambda architecture: Flink for the fast answer, Spark for the final one. Lambda's real cost is two codebases that must agree, and when they drift, the provisional numbers advertisers see stop converging on what they are billed. Kappa removes that by treating everything as a stream: one streaming job, and a reprocess is a replay of the log.
+
+I'd keep two paths, and remove the cost that matters, the second codebase:
+
+- **Why not pure Kappa here.** The final verdict needs things a replayed stream does not give cheaply: a whole day of events at once for sophisticated invalid traffic, the newest lists applied to events from the morning, exact dedupe across days, and a rerun that gives the same answer weeks later for an audit or a dispute. Keeping weeks of events in Kafka to replay them costs more than reading them from S3.
+- **One codebase, two runs.** Flink can run the same DataStream program in batch execution mode over bounded input. Write the rules, the cap logic and the verdict as one library, run it as the streaming job over Kafka and as the daily batch over S3, and the two paths cannot disagree about what a rule means. Spark stays only for the whole-day models and joins that have no streaming form.
+- **Measure the drift.** Section 4 of the post filter compares online and final verdicts every day. Compare provisional and final aggregates the same way; a gap that grows is two codebases drifting.
+
+### Geo-distributed architecture
+
+Events start on phones everywhere, and a beacon that has to cross an ocean is slow and is more often lost. The answer is edge ingestion clusters in several geographic regions: the gateway, the ingestion service and a Kafka cluster near the users, acknowledging events locally.
+
+This design already runs three data centres with a user's traffic mostly in one, so the edge is the same stack, placed by geography:
+
+| Concern | At the edge | Why |
+| --- | --- | --- |
+| Online verdicts and caps | Local: lists, flags and rules in memory, a Redis Cluster per region | The 40 ms budget cannot include a cross-region round trip |
+| Events | Local Kafka, mirrored to the central region with MirrorMaker 2 | One cross-region stream instead of a hop per event |
+| Flink, S3, Spark, OLAP, PostgreSQL | Central | Billing needs one place where every event of a campaign meets |
+| Feedback | Flags and lists mirrored out to every region | Within the same one-minute target |
+
+Where it breaks: a user who moves between regions has counts split across two Redis clusters, so online caps undercount for that user until Flink's capped pairs reach the new region; the post filter keeps billing exact. A phone that resends to a second region creates a copy, which the signed event id lets the batch remove. And cross-region transfer, about 15 TB a day at peak rates (assumption), is the line on the bill that grows with every region ([non-functional requirements](../non-functional/)).
+
 ## Open questions
 
 - Do collectors send batches, and of roughly what size? The [one-pod page](../one-pod/) shows why it matters.
@@ -194,4 +232,7 @@ Write down, for each kind of invalid traffic you filter, which filter catches it
 - Uber, Real-Time Exactly-Once Ad Event Processing with Apache Flink, Kafka, and Pinot: https://www.uber.com/en-US/blog/real-time-exactly-once-ad-event-processing/
 - Cloudflare, Counting things, a lot of different things: https://blog.cloudflare.com/counting-things-a-lot-of-different-things/
 - Envoy rate limit service README: https://github.com/envoyproxy/ratelimit
+- Jay Kreps, Questioning the Lambda Architecture: https://www.oreilly.com/radar/questioning-the-lambda-architecture/
+- Apache Flink, Execution Mode (Batch/Streaming): https://nightlies.apache.org/flink/flink-docs-stable/docs/dev/datastream/execution_mode/
+- Apache Kafka, Geo-Replication (MirrorMaker 2): https://kafka.apache.org/documentation/#georeplication
 - MRC, Invalid Traffic Detection and Filtration Standards Addendum (June 2020): https://mediaratingcouncil.org/sites/default/files/Standards/IVT%20Addendum%20Update%20062520.pdf
