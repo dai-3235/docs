@@ -36,7 +36,7 @@ The filter exists so that billing and reporting count only events a person plaus
 
 ## 2. Requirements
 
-The 600K figure is ad requests per second at peak, with about as many events (assumption). Every other figure is a target or an assumption. [Non-functional requirements](../non-functional/) works through scale, latency, SLAs, failover and monitoring in detail.
+The 600K figure is ad requests per second at peak, with events at about the same rate. Every other figure is a target or an assumption. [Non-functional requirements](../non-functional/) works through scale, latency, SLAs, failover and monitoring in detail.
 
 ### Functional requirements
 
