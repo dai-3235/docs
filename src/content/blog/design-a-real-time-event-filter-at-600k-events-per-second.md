@@ -8,7 +8,7 @@ draft: true
 protected: false
 ---
 
-An advertiser pays for every impression and click, and some of those come from bots, click farms and scripted accounts. If the bad events reach billing, the advertiser pays for nothing and stops trusting the numbers. The filter has to decide on every ad event as it happens, valid or invalid, while the stream peaks at 600,000 events per second.
+An advertiser pays for every impression and click, and some of those come from bots, click farms and scripted accounts. If the bad events reach billing, the advertiser pays for nothing and stops trusting the numbers. The filter has to decide on every ad event as it happens, valid or invalid, while the stream peaks at 600,000 events per second. It also keeps the count behind every frequency cap, so a user sees a campaign only so many times a day and the advertiser never pays past that.
 
 This post designs that filter on the JVM with Finagle and Finatra. It starts with a single pod: what Kubernetes, the Linux box, the JVM and Finagle's threads have to agree on before one instance runs well. Then it scales out only as far as measurements demand. It is a design with labelled targets and assumptions, not a report on a running system.
 
@@ -26,7 +26,8 @@ Proposal. The filter exists so that billing and reporting only count events a pe
 | --- | --- | --- |
 | Event collectors | A verdict on each event in the batch they send | Milliseconds, in the call |
 | Ad server | A yes or no on "is this request likely a bot?" before it picks an ad | Milliseconds, in the call |
-| Billing and reporting | Every event stored with its verdict, plus corrections from long-window rules | Before billing closes |
+| Ad server | Which candidate campaigns this user has already reached the cap for | Milliseconds, in the call |
+| Billing and reporting | Every event stored with its verdict, plus corrections from long-window rules and impressions over a frequency cap | Before billing closes |
 | Integrity analysts | Rule changes that go live without a deploy, and the counts behind a decision | Minutes |
 
 ## 2. Requirements
@@ -34,9 +35,10 @@ Proposal. The filter exists so that billing and reporting only count events a pe
 **Owner points**
 
 - design large scale in social media with 600K qps
+- it count should also cover the frequency cap count
 - TODO: The few things it must do, and what it must never get wrong.
 
-Proposal. The 600K figure is events per second into the filter. Every other target below is a placeholder for the owner to confirm or replace.
+Proposal. The 600K figure is events per second into the filter. Frequency caps are per user and campaign, with windows up to 24 hours; only valid impressions count toward them, and both the ad server and billing read them. Every other target below is a placeholder for the owner to confirm or replace.
 
 ### Functional requirements
 
@@ -46,6 +48,7 @@ Proposal. The 600K figure is events per second into the filter. Every other targ
 4. Use long-window counts, up to 24 hours, to flag keys for later calls and to correct earlier verdicts before billing.
 5. Evaluate rules written in a small expression language, and load a new rule set without a restart.
 6. Answer a pre-bid check: is this user, IP or device currently flagged?
+7. Count valid impressions per user and campaign against each campaign's frequency cap, over windows up to 24 hours. Answer the ad server's cap check before it picks an ad, and mark every impression over a cap as not billable.
 
 ### Non-functional requirements
 
@@ -54,6 +57,8 @@ Proposal. The 600K figure is events per second into the filter. Every other targ
 | Throughput | 600K events per second at peak, run at no more than 50% CPU | The other half is for attack surges |
 | Filter call latency | p99 under 20 ms for a batch (target) | The caller is holding events or an ad request |
 | Pre-bid check | p99 under 10 ms (target) | It spends from the ad server's own deadline |
+| Cap check | p99 under 10 ms (target), in parallel with the pre-bid check | Same deadline |
+| Cap accuracy for billing | No impression billed past a cap; no billable impression marked over a cap by a duplicate | Overcharging the advertiser and giving away paid impressions are both billing errors |
 | Availability | The filter never blocks the caller; when a dependency is slow it answers with what it has | Ads and logging must keep flowing |
 | Rule changes | Live in under a minute, atomically | Attacks change faster than deploys |
 
@@ -78,6 +83,9 @@ flowchart LR
   I --> LW["Long-window counter<br/>Kafka Streams, 24 h"]
   LW --> G["Flags<br/>compacted Kafka topic"]
   LW --> X["Corrections<br/>Kafka"]
+  L --> FC["Frequency cap counter<br/>Kafka Streams, by user"]
+  AS -- "checkCaps" --> FC
+  FC -- "over-cap impressions" --> X
   G --> F
   R["Rules API<br/>Finatra HTTP"] --> F
 ```
@@ -95,6 +103,7 @@ The parts:
 - **Counting service.** A Finatra ThriftMux service holding short-window counts (up to 10 minutes) in memory. The filter routes each key to the one instance that owns it. Losing an instance loses at most 10 minutes of counts for its keys, which is why it needs no storage.
 - **Long-window counter.** A Kafka Streams application holding windows from 10 minutes to 24 hours in durable state. It flags keys for future calls and emits corrections for events already passed.
 - **Flags.** A compacted Kafka topic that every filter pod holds in memory.
+- **Frequency cap counter.** A Kafka Streams application keyed by user that counts valid impressions per campaign, exactly once, from the labelled events. It marks impressions over a cap as not billable, and answers the ad server's cap check from its own state through a Finatra ThriftMux endpoint in the same pod.
 - **Rules API.** A Finatra HTTP service that validates, versions and publishes rule sets.
 
 The collectors already store every event in Kafka. They store it with its verdict, so the filter adds no write to the call path and no event can be lost between verdict and storage.
@@ -105,9 +114,12 @@ The collectors already store every event in Kafka. They store it with its verdic
 | --- | --- | --- |
 | Seconds to 10 minutes | Counting service, inside the call | Nothing. Kafka is not involved |
 | 10 minutes to 24 hours | Long-window counter, from Kafka | Delays a flag by the lag. A few seconds against a one-hour or 24-hour threshold changes almost nothing |
+| Up to 24 hours, frequency caps | Frequency cap counter, from Kafka | Lets the ad server serve a capped campaign again for the length of the lag, unless the serve is held as pending (section 6). Billing is not affected: the counter decides in order, whatever the lag |
 | Any, after the fact | Corrections to billing | Must land before billing closes. Lag is measured against that deadline, not against the call |
 
-A burst, the thing that needs a real-time answer, is always a short window. A 24-hour threshold is a slow-moving pattern by definition, so it can ride the queue.
+A burst, the thing that needs a real-time answer, is always a short window. A 24-hour fraud threshold is a slow-moving pattern by definition, so it can ride the queue.
+
+A frequency cap is the exception: a 24-hour window that the ad server reads on every request, by exact count. It still rides the queue, because the count has to be durable and exact for billing, and a queue in key order gives both. What the serve path needs on top is a way to cover the seconds between a serve and its impression arriving, which section 6 adds.
 
 ## 4. Data model and stores
 
@@ -126,7 +138,9 @@ Proposal.
 | Long-window increment | dimension, key, minute bucket, delta | Kafka, keyed by `(dimension, key)` | Routes every count for a key to one owner |
 | Long-window counts | dimension, key, 60 one-minute and 24 one-hour buckets | Kafka Streams state store (RocksDB), with changelog and standby | 24 hours of state cannot be rebuilt by replay in any useful time |
 | Flag | dimension, key, rule id, expires at | Compacted Kafka topic, and in memory in every filter pod | Every reader holds the whole set |
-| Correction | event id range or key and window, new verdict | Kafka | Billing applies it before it closes |
+| Correction | event id range or key and window, new verdict; or one impression's event id, over cap | Kafka | Billing applies it before it closes, idempotent by event id |
+| Frequency cap state | user; per campaign, the time and an 8-byte event id hash of each of its last N impressions, where N is the cap | Kafka Streams state store (RocksDB), with changelog and standby | A day of billing-relevant counts must survive a restart |
+| Campaign cap | campaign, cap, window | Compacted Kafka topic, in memory in every cap pod | Every cap pod needs every campaign's cap |
 | Rule set | version, rule text, compiled form | Rules API store, published on a compacted topic | One version is live everywhere at a time |
 
 ### How big the count state gets
@@ -145,6 +159,12 @@ Worked example, with assumed key counts to replace by measurement:
 | Long window, 24 hours, four dimensions | 500 million | 10% | about 450 | about 51 GB, 102 GB with standbys |
 
 The prototype in section 12 measured 624 bytes per full short-window key, not 350, because an open-addressing map at most half full reserves bucket space for its empty slots too. Keep the buckets in a separate array indexed only by occupied keys, or budget for twice the estimate.
+
+The frequency cap state has a different shape. Its key space is users times campaigns, far larger than any fraud dimension, so a bucket ring per pair is out: at 624 bytes, a billion pairs is 624 GB. It needs much less. A pair with a cap of N only has to remember its last N impressions, because any window up to 24 hours is answered exactly by counting how many of those fall inside it, and most pairs see one or two impressions a day. Each remembered impression is 12 bytes: its time in seconds and an 8-byte hash of its event id. A 4-byte hash would collide a few times a day at this volume, and each collision would bill an impression past the cap.
+
+| Tier | Active (assumption) | Bytes | State |
+| --- | --- | --- | --- |
+| Frequency caps, 24 hours | 200 million users, 6 capped campaigns each, 1.2 billion pairs | about 32 per pair (campaign id, two impressions on average), 60 per user | about 50 GB, 100 GB with standbys |
 
 The short tier fits in memory on a handful of pods. The long tier is why it uses a disk-backed store: 102 GB is about 10 GB of local disk per pod across 10 pods, with the hot keys in RocksDB's block cache.
 
@@ -183,6 +203,8 @@ Proposal. A collector sends a batch of about 100 events (assumption). The filter
 
 When the counting service is slow or down, step 3 times out and the filter answers from steps 2 and 4 without the count rules, marking those verdicts as partial. The caller is never blocked past its budget. The long-window tier still sees every event, so a burst missed in the call is caught by corrections.
 
+Frequency caps take no part in the call. The collectors store each impression with its verdict, and the frequency cap counter picks the valid ones up from Kafka, a few seconds later.
+
 When a whole batch fails (a decode error, a rule that throws), the filter returns "unevaluated" for the affected events rather than an error. The collector stores them as such, and a replay job evaluates them later.
 
 ### What goes wrong in production
@@ -200,6 +222,8 @@ When a whole batch fails (a decode error, a rule that throws), the filter return
 | Catch-up false positives | After a lag, the long-window counter drains a backlog in seconds; counted by arrival time, every key would look like an attack | Count by the event's server-side timestamp, never arrival time or the client's clock, which an attacker controls |
 | Rebalance storms on deploy | Each rolling restart moves long-window partitions and stalls flags | Static membership (`group.instance.id`) and the cooperative sticky assignor; standbys so a move lands on a warm copy |
 | Flag flapping | A flag expires, the bot resumes, gets flagged again, repeats | Each repeat flag on the same key doubles its expiry, up to a cap |
+| Logged-out traffic on caps | One cap pod pegged; every logged-out impression shares the user id "unknown" | Never key a cap on an empty id. Key logged-out traffic by device, and skip caps when there is neither |
+| Cap counter lag near billing close | Over-cap marks would arrive after billing closed | Alert on lag against the billing deadline, not against the call. Billing waits for the counter to pass the close time before it closes |
 | Bad rule rollout | A new rule rejects a large share of real traffic | Shadow mode first: the new version evaluates a copy of live traffic and the diff is reviewed before activation. Rollback is one call |
 
 ## 6. The algorithms, step by step
@@ -211,7 +235,7 @@ When a whole batch fails (a decode error, a rule that throws), the filter return
 
 **Draft**
 
-Proposal. Four hard problems: threading in a Finagle service on the hot path, thread-safe counts, counting across all pods, and hot keys.
+Proposal. Five hard problems: threading in a Finagle service on the hot path, thread-safe counts, counting across all pods, hot keys, and the one count that must be exact, the frequency cap.
 
 ### Threading: Finagle's I/O threads are not your threads
 
@@ -255,6 +279,7 @@ No count is ever synchronised between pods. Each key has exactly one owner, so i
 
 - **Short windows.** The filter uses Finagle's partition-aware ThriftMux client with consistent hashing, so each key always goes to the same counting instance, and a batch becomes one call per instance it touches. The partitioning APIs are marked experimental in the Finagle docs, so pin the Finagle version and test resharding. Finagle's default balancer, power of two choices, is not key-aware and would scatter one key's counts across instances.
 - **Long windows.** Increments are keyed by `(dimension, key)`, so Kafka sends them all to one partition, owned by one stream task.
+- **Frequency caps.** Labelled events are keyed by user, so all of a user's impressions land on one partition in one order. Every campaign's count for that user lives on the one owner.
 
 The alternative I'd pass on is a shared counter store, an `INCR` per event in a distributed cache. That is up to 2.4 million writes a second, a network hop for each, and every hot key landing on one shard of the cache. It is the same ownership problem moved into a system you can't tune.
 
@@ -275,6 +300,29 @@ A big botnet has the opposite shape: millions of lukewarm keys. It does not make
 
 When a key crosses a 24-hour threshold, its earlier events in that window already got "valid" verdicts. The long-window counter emits a correction naming the key and window, and billing reclassifies those events before it closes. The real-time verdict is the fast first answer; the correction is the complete one.
 
+### Frequency caps: the count that must be exact
+
+The fraud counts can be a little wrong in either direction, because a threshold has margin. A frequency cap has none. Count one impression twice and a paid impression is marked over the cap, which gives it away. Miss one and the advertiser pays past the cap. So the cap count gets the opposite treatment from the fraud counts: durable, in order, exactly once.
+
+**Shard by user, not by user and campaign.** An ad request checks tens to hundreds of candidate campaigns for one user. Keyed by user, that is one read on one owner. It also takes campaigns out of the hot-key problem: a large campaign is hot, but no single user is, except bots, and their impressions are invalid and never reach the cap counter.
+
+**Decide in partition order.** The counter consumes the labelled events topic, keyed by user, so a user's impressions arrive in one order and every pod restart replays the same order. For each valid impression it reads the user's state, drops the campaign's remembered impressions that have left the window, and checks the rest against the cap. Under the cap, it remembers this one. At the cap, it emits an over-cap mark for this impression's event id. Which impression is the one too many is decided once, by that order, and never by a clock. A punctuator on the same stream thread sweeps the store every hour and deletes users with nothing left in any window. The delete writes a tombstone, so the changelog forgets them too, and the store stays the size of a day's active users.
+
+**Exactly once, from Kafka to Kafka.** The counter runs with `processing.guarantee=exactly_once_v2`. The state update, the over-cap mark and the input offset commit together, so a crash mid-batch neither drops nor doubles a count. Under exactly-once, Kafka Streams commits every 100 ms by default, and billing reads the marks with `read_committed`.
+
+**Duplicates from before Kafka.** Exactly-once covers what happens inside the counter, not a collector that stores the same impression twice after a retry. The id hashes in the state catch those: a duplicate belongs to the same pair, so its hash is among that pair's last N impressions and is skipped. A duplicate of an impression already over the cap gets a second over-cap mark with the same event id, which billing applies idempotently.
+
+**Valid impressions only, judged once.** The counter counts what the call judged valid. A partial verdict, where the counting call timed out, counts as valid. An unevaluated event counts when the replay job's verdict arrives, as a late impression in partition order at that point, never inserted back into the order it missed. If a long-window correction later invalidates one of those impressions, the cap is not recounted. Recounting would move "the one too many" to a later impression, whose own mark might already be billed, and the corrections would cascade. The cost is the occasional paid impression marked over the cap after a fraud correction, a small loss on the publisher's side that billing can report.
+
+**Cover the serve-to-impression gap.** An impression reaches the counter seconds after the ad server served it. In those seconds, and on a page with several ad slots, the same capped campaign can be served again. Two cheap measures:
+
+1. The ad server never puts one campaign in two slots of the same request.
+2. After the auction, the ad server tells the cap owner which campaigns it served, fire and forget. The owner keeps each serve as pending for 60 seconds (assumption) in memory and counts it in the cap check until its impression arrives or it expires.
+
+Pending serves have their own single writer. Two cap-check threads in each pod each own the pending serves of half its users, and a Netty thread hands every `checkCaps` and `recordServes` call to the owning one. That thread reads the user's counted impressions from the local store, read-only, and counts a pending serve only while no impression of that campaign newer than the serve has been counted. The stream thread never touches pending serves, and a pending serve never needs to find its impression: an impression newer than the serve stands in for it. Two serves of one campaign inside the gap can still let one more through.
+
+Pending serves are not durable and do not need to be. Losing them on a restart over-serves for at most a minute, and billing is still exact, because over-cap marks come only from impressions.
+
 ## 7. Read and query paths
 
 **Owner points**
@@ -290,6 +338,12 @@ Proposal.
 The ad server asks whether a user, IP or device is flagged. The filter answers from its in-memory flag set, so a check is a hash lookup and the answer is at most a few seconds stale. On a missed deadline, the ad server serves the ad anyway: blocking real users costs revenue on every request, and the event will still be filtered and corrected for billing.
 
 A new filter pod reports ready only after it has caught up on the flags topic and warmed up. A pod that answers from an empty flag set says "not flagged" to everything.
+
+### Cap check
+
+The ad server sends the user and its candidate campaigns, in parallel with the pre-bid check. Kafka Streams tracks which instance owns each partition and the endpoint it advertises in `application.server`, so any cap pod can forward the call to the owner in at most one hop, and the ad server's client can learn the map and go straight there. The owner reads the user's state from its local store, adds pending serves, and returns the capped campaigns.
+
+On a missed deadline the ad server serves anyway, as with the pre-bid check. Billing does not charge past the cap whatever the ad server does, so failing open gives away an impression; it never overcharges. A campaign that must never over-deliver can ask to be left out of the auction when the check fails.
 
 ### Analyst lookups
 
@@ -310,7 +364,7 @@ Proposal.
 | Attackers probe the thresholds | Rules and thresholds are never exposed; flags expire rather than being lifted on demand | A patient attacker staying just under every threshold |
 | Attackers forge timestamps | Windows use server-side time only | |
 | A bad rule rejects real traffic | Shadow mode before activation; one-step rollback | Rules that are only wrong for one segment |
-| IPs and device ids are personal data | Counts and flags expire within 24 hours; nothing keyed by them is kept longer | Retention of raw events follows the platform's policy |
+| User ids, IPs and device ids are personal data | Counts and flags expire within 24 hours; nothing keyed by them is kept longer. Cap state is deleted, with a changelog tombstone, once a user has no impression left in any window | Retention of raw events follows the platform's policy |
 | Rules API misuse | Authenticated, audited writes; every rule set version kept | |
 
 ## 9. The API
@@ -325,9 +379,11 @@ Proposal.
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
-| `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag | Yes; counts may double on a retry, within the margin of the thresholds |
+| `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag | Yes; fraud counts may double on a retry, within the margin of the thresholds. Cap counts never double: they come from stored impressions, deduplicated by event id |
 | `checkRequest` (Thrift) | Ad server to filter | user, IP, device | verdict and reason | Yes |
 | `incrementAndGet` (Thrift) | Filter to counting service | keys and deltas for one instance | current short-window counts | No; the filter does not retry it |
+| `checkCaps` (Thrift) | Ad server to frequency cap counter | user, candidate campaigns | campaigns at their cap, with counted and pending impressions | Yes |
+| `recordServes` (Thrift) | Ad server to frequency cap counter | user, campaigns served, request id | nothing | Yes, by request id |
 | `PUT /rules/{version}` | Analyst to rules API | rule set text | compile errors or accepted version | Yes, by version |
 | `POST /rules/{version}/shadow` | Analyst to rules API | version | diff report against the live version | Yes |
 | `POST /rules/{version}/activate` | Analyst to rules API | version | active version | Yes |
@@ -354,7 +410,7 @@ The trigger that changes this is the flag set outgrowing pod memory. Even then, 
 
 ### Do we need a key-value store? Not a separate one
 
-A compacted Kafka topic keeps at least the last value for every key, and Kafka documents it for restoring state after a crash, so the flags topic is already what a new pod rebuilds from. The 24-hour counts do need a disk-backed store, and Kafka Streams provides one per task: RocksDB, with a changelog topic and a standby. A separate key-value service would be one more system holding data that already has a home. It comes back if analysts need history the topics no longer hold, off the hot path.
+A compacted Kafka topic keeps at least the last value for every key, and Kafka documents it for restoring state after a crash, so the flags topic is already what a new pod rebuilds from. The 24-hour counts do need a disk-backed store, and Kafka Streams provides one per task: RocksDB, with a changelog topic and a standby. A separate key-value service would be one more system holding data that already has a home. The frequency cap state is the same: a Kafka Streams store per task, answering the cap check from local disk. It comes back if analysts need history the topics no longer hold, off the hot path.
 
 ### The rest
 
@@ -416,6 +472,7 @@ Thread count matters less than busy threads per core.
 | Filter, 8 vCPU | 6 evaluation, 2 Netty | flush, flags consumer, Kafka producer sender, timer, GC, JIT | about 35 |
 | Counting service, 4 vCPU | 3 shard threads, 1 Netty | timer, GC, JIT | about 20 |
 | Long-window counter, 4 vCPU | 3 stream threads | RocksDB flush and compaction, Kafka clients, GC, JIT | about 30 |
+| Frequency cap counter, 4 vCPU | 2 stream threads, 1 Netty, 2 cap-check threads | RocksDB, Kafka clients, GC, JIT | about 30 |
 
 Six evaluation threads on eight cores, not eight, leaves room for the Netty threads, the Kafka sender and the collector.
 
@@ -432,14 +489,15 @@ Worked example, with assumed costs to replace by measurement:
 | Filter | 600K events/s, plus 200K checks/s | 100 µs per event, 20 µs per check | 64 | 128 | 16 × 8 vCPU, 8 GiB |
 | Counting service | 1.2M increments/s on two dimensions, in 24K calls/s | 2 µs per increment, 50 µs per call | 4 | 8 | 4 × 4 vCPU, 8 GiB, the minimum for spread |
 | Long-window counter | 1M increments/s after combining | 20 µs per increment | 20 | 40 | 10 × 4 vCPU, 8 GiB, 50 GB local SSD |
+| Frequency cap counter | 400K valid impressions/s (assumption), plus 200K cap checks/s | 20 µs per impression, 30 µs per check | 14 | 28 | 8 × 4 vCPU, 16 GiB, 30 GB local SSD |
 
-That is 30 pods and about 200 vCPUs, plus the Kafka cluster, sized on its own.
+That is 38 pods and about 220 vCPUs, plus the Kafka cluster, sized on its own.
 
 The 100 µs per event is unverified in either direction. The prototype in section 12 showed that rule evaluation is not where the cost is: 5,000 rules took single-digit microseconds per event. It left out decode, the network, Thrift and Finagle, so only a real pod can say what an event costs end to end. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 
 ### Step 5: partitions, the one thing sized up front
 
-Adding pods is cheap. Adding partitions to the long-window increments topic is not: it changes which partition owns a key, and 24 hours of state would have to move. That is the one place I'd over-provision on day one: 256 partitions, so stream tasks can spread far beyond the 30 threads the tier starts with.
+Adding pods is cheap. Adding partitions to the long-window increments topic is not: it changes which partition owns a key, and 24 hours of state would have to move. That is the one place I'd over-provision on day one: 256 partitions, so stream tasks can spread far beyond the 30 threads the tier starts with. The same holds for the labelled events topic the cap counter reads: its partition count decides which pod owns each user, so it gets 256 as well.
 
 ### Step 6: multiply
 
@@ -451,6 +509,7 @@ Adding pods is cheap. Adding partitions to the long-window increments topic is n
 | Long-window lag growing at peak | Add stream pods, up to the partition count | Standbys rebuild on the new pods |
 | Long-window disk near its limit | Count-min sketch for the long tail, exact counts only past a few events | Approximate counts for low-volume keys |
 | Flag set near the per-pod cap | Bloom filter in process, flagged keys in a remote store | A network hop for the flagged share |
+| Cap check p99 near its budget | Add cap pods, up to the partition count | Standbys rebuild on the new pods; checks for users on moving partitions fail open for the move |
 
 ## 12. Checking that it works
 
@@ -461,11 +520,12 @@ Proposal.
 - **Kafka slowness.** Throttle the Kafka cluster during a load test. Filter p99 must not move; only dropped long-window increments should rise.
 - **Catch-up.** Stop the long-window counter for 10 minutes during a replay and restart it. No flags may appear that a run without the stop did not produce.
 - **Concurrency.** A test that asserts no count or rule state is reachable from more than one writer thread, and a rule swap under full load.
+- **Frequency caps.** Replay a day of impressions with collector duplicates injected and cap pods killed mid-run. The over-cap marks must match an offline count of the same input exactly, not approximately.
 - **Failure drills.** Kill a counting instance during an attack replay and measure what passes. Do a rolling restart of every tier at peak.
 
 ### What a prototype showed
 
-A throwaway prototype of the filter's threading and the counting shards, in plain Java with no dependencies, is on the [`prototype/event-filter`](https://github.com/dai-3235/docs/tree/prototype/event-filter/prototypes/event-filter) branch. It leaves out the network, Thrift, Finagle and Kafka, so it checks the concurrency design and the cost of the rule work, not the platform. One run on a 10-core laptop, plus a control run with the counting tables pre-sized:
+A throwaway prototype of the filter's threading and the short-window counting shards (not the frequency caps), in plain Java with no dependencies, is on the [`prototype/event-filter`](https://github.com/dai-3235/docs/tree/prototype/event-filter/prototypes/event-filter) branch. It leaves out the network, Thrift, Finagle and Kafka, so it checks the concurrency design and the cost of the rule work, not the platform. One run on a 10-core laptop, plus a control run with the counting tables pre-sized:
 
 | Question | Result | What it changes |
 | --- | --- | --- |
@@ -485,6 +545,8 @@ Every figure is one run on one laptop, and the laptop's efficiency cores made lo
 - Retried calls may double-count a few short-window increments.
 - Long-window flags arrive seconds late; their effect on earlier events comes through corrections, not verdicts.
 - Threshold rules catch volume, not a careful adversary spread thin across many keys.
+- The ad server can over-serve a capped campaign by a serve or two when pending serves are lost or a cap check fails open. Billing stays exact.
+- An impression invalidated after the fact still counts toward its user's cap, so a later paid impression can be marked over the cap.
 - Every per-event cost, key count and pod count above is an assumption until one pod is measured.
 
 ## How this compares
@@ -493,12 +555,12 @@ Four published systems that count at scale, and what each says about this design
 
 | System | What it does | What it confirms | What it changes |
 | --- | --- | --- | --- |
-| Netflix's distributed counter abstraction (2024) | Offers a best-effort counter on EVCache (memcached), for low latency and cost but with no idempotency, so retries are unsafe, and an eventually consistent counter that logs every increment as an event in Cassandra, keyed by event time and event id for idempotency, and rolls them up in the background a few seconds behind now. The post weighs and rejects two simpler designs for durable counts: aggregating in each instance's memory, which loses counts on restart, and partitioning counters by key on Kafka, which delays counts behind a busy partition and cannot audit or recount once pre-aggregated. About 75,000 count requests a second globally, single-digit millisecond latency | Two tiers that trade accuracy for speed, as here. The two designs Netflix rejects for durable counts are exactly this design's two tiers: in-memory counting for short windows, Kafka partitioned by key for long ones | Netflix rejects them because its counts must be durable and auditable. A fraud threshold need not be: losing a pod's last few minutes of counts lets some abuse through once, and the long tier's changelog keeps its counts across restarts. If exact counts ever matter, an idempotency key per `filterEvents` batch, as Netflix keys each increment, would stop retried calls double-counting |
-| Uber's ad event processing (2021) | Aggregates ad events in one-minute tumbling windows on Flink and Kafka with exactly-once semantics: transactional writes, `read_committed` reads and checkpoints every 2 minutes, because double-counted clicks overcharge advertisers. Each aggregate carries a UUID that downstream stores use to deduplicate | Kafka for the slow, durable path, with windows on server-side time buckets | This design is at-least-once because its counts are fraud thresholds, not invoices. Its corrections do reach billing, so each correction needs a unique id that billing deduplicates on, as Uber's aggregates have |
+| Netflix's distributed counter abstraction (2024) | Offers a best-effort counter on EVCache (memcached), for low latency and cost but with no idempotency, so retries are unsafe, and an eventually consistent counter that logs every increment as an event in Cassandra, keyed by event time and event id for idempotency, and rolls them up in the background a few seconds behind now. The post weighs and rejects two simpler designs for durable counts: aggregating in each instance's memory, which loses counts on restart, and partitioning counters by key on Kafka, which delays counts behind a busy partition and cannot audit or recount once pre-aggregated. About 75,000 count requests a second globally, single-digit millisecond latency | Two tiers that trade accuracy for speed, as here. The two designs Netflix rejects for durable counts are exactly this design's two fraud tiers: in-memory counting for short windows, Kafka partitioned by key for long ones | Netflix rejects them because its counts must be durable and auditable. A fraud threshold need not be: losing a pod's last few minutes of counts lets some abuse through once. A frequency cap must be, and it takes Netflix's side: durable state, and each impression's event id as its idempotency key |
+| Uber's ad event processing (2021) | Aggregates ad events in one-minute tumbling windows on Flink and Kafka with exactly-once semantics: transactional writes, `read_committed` reads and checkpoints every 2 minutes, because double-counted clicks overcharge advertisers. Each aggregate carries a UUID that downstream stores use to deduplicate | Kafka for the slow, durable path, with windows on server-side time buckets | The fraud counts are at-least-once because they are thresholds, not invoices. Frequency caps decide what is billed, so they get Uber's treatment: exactly-once processing in Kafka Streams and a unique id per over-cap mark that billing deduplicates on |
 | Cloudflare's rate limiting (2017) | Counts in an isolated system inside each data centre, because sending every counter to one central point has far too much latency. It keeps counters in memcache and approximates a sliding window from two fixed-window counters, wrongly allowing or limiting 0.003% of 400 million requests in their analysis. Increments are asynchronous, and mitigation state is cached in server memory | Count near the traffic, never centrally on the request path; keep the decision (flags) in local memory | The short tier could keep two counters per key instead of 70 buckets, about 35 times less memory for a small, measured error. That is the next step when short-window memory becomes the limit |
 | Envoy's rate limit service (open source) | A Go and gRPC service on the request path with counters in Redis and per-second to per-day limits. It optionally keeps a local cache of keys already over the limit, so it stops reading Redis for them. On a missed deadline it returns an error and the caller applies its failure mode, allowing the request by default | Fail open on the request path; remember locally which keys are already over the limit, the same idea as the in-memory flag set and skipping flagged keys here | A shared Redis store is the right design at moderate rates, and much simpler. This design's single-writer counting service is only worth it at rates where Redis round trips and hot Redis shards become the bottleneck |
 
-The pattern across all four: nobody puts an exact, globally consistent count on the request path. They either count locally and accept a small error, or count durably and accept delay. This design does both, split by window length.
+The pattern across all four: nobody puts an exact, globally consistent count on the request path. They either count locally and accept a small error, or count durably and accept delay. This design does both: fraud counts split by window length, and frequency caps counted durably, with pending serves covering the delay on the serve path.
 
 ## Open questions
 
@@ -506,6 +568,9 @@ The pattern across all four: nobody puts an exact, globally consistent count on 
 - Do collectors write events with verdicts to Kafka, as drafted, or does the filter write them?
 - Which dimensions need short-window counts inside the call? The draft assumes user and IP.
 - Is the 10-minute boundary between the two counting tiers right for the rules in use?
+- Are caps rolling 24-hour windows or calendar days, and in whose time zone? The state above answers either, but billing and advertisers must agree on one.
+- Is the ad server allowed to over-serve a capped campaign by one or two, as drafted, or must some campaigns fail closed?
+- Are labelled events already keyed by user? If not, the cap counter repartitions them, which adds a topic and a hop of lag.
 - Replace or confirm the targets in section 2 and the assumed costs and key counts in sections 4 and 11.
 - Sections 1, 7 and 8 are thin for a 45 minute walk. Merge them into Requirements and Workflows, as in other system design posts?
 
@@ -535,6 +600,8 @@ TODO: Link the matching doc or post.
 - Kafka, consumer configs (`group.instance.id`, `partition.assignment.strategy`): https://kafka.apache.org/44/configuration/consumer-configs/
 - Kafka, KafkaConsumer and KafkaProducer thread safety: https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html and https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/producer/KafkaProducer.html
 - Kafka, design (log compaction): https://kafka.apache.org/44/design/design/
+- Kafka Streams, configuration (`processing.guarantee`, `exactly_once_v2`, commit interval under exactly-once): https://kafka.apache.org/44/streams/developer-guide/config-streams/
+- Kafka Streams, interactive queries (`application.server`, finding the instance that owns a key): https://kafka.apache.org/44/streams/developer-guide/interactive-queries/
 - Kafka Streams, architecture and state stores: https://kafka.apache.org/44/streams/architecture/ and https://kafka.apache.org/44/streams/developer-guide/processor-api/
 - Kubernetes, CPU management policies: https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/
 - Kubernetes, Pod quality of service classes: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
