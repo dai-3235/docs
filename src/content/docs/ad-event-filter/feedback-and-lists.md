@@ -7,7 +7,7 @@ sidebar:
   order: 5
 ---
 
-The [post filter](../post-filter/) finds what the online filter could not see: a key over a 24-hour threshold, a capped user and campaign pair, a new range of data centre addresses. Each finding is worth more the sooner the [online filter](../online-filter/) acts on it, because until then the source is still being served. This page is how findings and reference lists get to every online pod within a minute, and how to stop a bad list from blocking real users.
+The [post filter](../post-filter/) finds what the fast filters could not see: a key over a 24-hour threshold, a capped user and campaign pair, a new range of data centre addresses. Each finding is worth more the sooner the [pre-bid and online filters](../online-filter/) act on it, because until then the source is still being served ads. This page is how findings and reference lists reach every ad server and online pod within a minute, how to stop a bad list from blocking real users, and what the loop is worth in quality and revenue.
 
 ## 1. What flows back
 
@@ -19,6 +19,8 @@ flowchart LR
   EXT["Industry and cloud lists"] --> LS
   AN["Analysts"] --> LS
   LS --> LT["Lists<br/>compacted topic, versioned"]
+  FL --> AS["Every ad server<br/>pre-bid filter"]
+  LT --> AS
   FL --> ON["Every online filter pod<br/>background thread"]
   LT --> ON
   CP --> CS["Counting service<br/>owner of each user"]
@@ -26,12 +28,12 @@ flowchart LR
 
 | What | From | To | Delay (target) |
 | --- | --- | --- | --- |
-| Flag: a user, IP or device over a long-window threshold | Streaming job | Every online pod | Under a minute |
-| Capped pair: a user and campaign at the cap, until a time | Streaming job | The counting instance that owns the user | Under a minute |
-| New invalid sources found in the batch pass: data centre ranges, device farm ids, bad apps or sites | Batch pass, via the list service | Every online pod | The next list version after the pass |
-| Reference lists: data centre IPs, spiders and bots, blocked sources | Industry and cloud providers, via the list service | Every online pod | Under a minute after the list service takes a new version |
+| Flag: a user, IP or device over a long-window threshold | Streaming job | Every online pod; every ad server, for general flags | Under a minute |
+| Capped pair: a user and campaign at the cap, until a time | Streaming job | The counting instance that owns the user, which answers the ad server's `checkCaps` | Under a minute |
+| New invalid sources found in the batch pass: data centre ranges, device farm ids, bad apps or sites | Batch pass, via the list service | Every ad server and online pod | The next list version after the pass |
+| Reference lists: data centre IPs, spiders and bots, blocked sources | Industry and cloud providers, via the list service | Every ad server and online pod | Under a minute after the list service takes a new version |
 
-Flags are many, short-lived and machine-made, so they go straight from the streaming job to the online pods. Lists are fewer, long-lived and partly from outside, so they go through one service that can check them first. That difference decides almost everything below.
+Flags are many, short-lived and machine-made, so they go straight from the streaming job to the pods that use them. Lists are fewer, long-lived and partly from outside, so they go through one service that can check them first. That difference decides almost everything below.
 
 ## 2. Data centre IPs, kept current
 
@@ -56,9 +58,9 @@ A small Finatra HTTP service with one job: turn many sources into one versioned 
 
 The protected list matters most. A mobile carrier's shared NAT addresses, a large corporate proxy, a privacy relay: real people behind one address that a careless list can block in one version. The MRC rules require exception strings and an effort to minimise false positives for this reason.
 
-## 4. In the online pod
+## 4. In the ad server and online pods
 
-One background thread per pod reads the flags and lists topics. Nothing on the verdict path waits for it.
+The ad servers and the online filter pods load lists and flags the same way, through one shared library. One background thread per pod reads the flags and lists topics. Nothing on the verdict path waits for it.
 
 - **IP ranges** are compiled into sorted, non-overlapping arrays of range starts and ends, IPv4 as `long`s and IPv6 as pairs of `long`s. A lookup is a binary search: a few hundred thousand ranges take under 20 comparisons.
 - **User agent patterns** are compiled into one matcher that checks all patterns in a single pass over the string.
@@ -77,9 +79,31 @@ The counting service does the same for capped pairs, keeping only the users it o
 | A duplicate in the stream flags a key early | Flags expire; the batch pass judges every event again, so a false flag costs serving, not billing |
 | Sophisticated detection is reverse-engineered | Findings that would reveal how they were found are applied silently: the event is accepted and not billed, rather than blocked before the ad is served |
 
-The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online verdict is invisible to the traffic source; a pre-bid refusal is not. So every flag carries a class, general or sophisticated. `filterEvents` uses both; `checkRequest` uses only general flags.
+The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online verdict is invisible to the traffic source; a pre-bid refusal is not. So every flag carries a class, general or sophisticated. The event filters use both; the pre-bid filter in the ad server uses only general flags.
 
-## 6. The API
+## 6. What the loop is worth: quality and revenue
+
+Every invalid event the post filter finds was served first. The loop's value is moving each kind of finding earlier, ideally all the way to the pre-bid filter, where stopping it costs nothing.
+
+| Where it is caught | What it costs |
+| --- | --- |
+| Pre-bid | Nothing. No ad is served, so no slot is used, no event is stored and nothing is removed later |
+| Online event filter | The ad slot. The ad was served to an invalid source and the slot earned nothing |
+| Post filter | The slot, and if the event was billed provisionally, a refund or credit later |
+
+Where the revenue comes from:
+
+- **Slots go to campaigns that can be billed.** Without a pre-bid cap check, an impression over a cap is served and then marked not billable. With it, that slot goes to another campaign that can pay for it. This is the most direct gain.
+- **Advertiser budget reaches real people.** Less invalid traffic means better results per dollar for advertisers, which supports what they are willing to pay, and fewer refunds and disputes.
+- **Compliance stays sellable.** Buyers that require MRC or TAG practices can keep buying ([compliance](../compliance/)).
+- **False blocks are found and undone.** The same loop measures the other direction: events the fast filters refused that the batch pass judges valid. Each one was a real impression given up. Watch them by rule and list version and roll back a bad version within minutes, because a false block is the most expensive mistake the system can make.
+
+Two numbers measure the loop, both from joining the fast filters' decisions to the batch pass's final verdicts:
+
+1. **Pre-bid catch rate.** Of all the traffic the batch pass finally judges invalid, the share the pre-bid filter had already refused. The loop's job is to raise it.
+2. **False block rate.** Of everything the fast filters refused, the share the batch pass judges valid. This is the limit on how far the catch rate can be pushed.
+
+## 7. The API
 
 | Operation | Who | Input | Result |
 | --- | --- | --- | --- |
@@ -88,7 +112,7 @@ The last row comes from the MRC rules: blocking up front tells the source it was
 | `POST /lists/{kind}/versions/{v}/approve` | Analyst | version | published version |
 | `POST /lists/{kind}/rollback` | Analyst | target version | published version |
 
-## 7. Limits
+## 8. Limits
 
 - A finding is only as fast as the job that makes it. The batch pass's findings reach the online filter hours after the traffic.
 - The shadow check sees the last hour. A list entry that only hurts at another time of day gets through.

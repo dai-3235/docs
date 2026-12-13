@@ -55,10 +55,10 @@ Worked example, with assumed costs to replace by measurement:
 
 | Tier | Load | CPU per unit (assumption) | Cores at 100% | At 50% | Pods |
 | --- | --- | --- | --- | --- | --- |
-| Online filter | 600K events/s, plus 200K checks/s | 100 µs per event, 20 µs per check | 64 | 128 | 16 × 8 vCPU, 8 GiB |
-| Counting service | 1.2M increments and 400K cap checks/s, in 24K calls/s | 2 µs per increment or check, 50 µs per call | 4 | 8 | 8 × 4 vCPU, 16 GiB, sized by cap memory, not CPU |
+| Online event filter | 600K events/s | 100 µs per event | 60 | 120 | 15 × 8 vCPU, 8 GiB |
+| Counting service | 1.2M increments and 400K cap checks/s in 24K calls/s, plus 200K `checkCaps` calls/s from ad servers | 2 µs per increment or check, 50 µs per call | 14 | 29 | 8 × 4 vCPU, 16 GiB; CPU and cap memory both land here |
 
-That is 24 pods and 160 vCPUs for the online side. The [post filter](../post-filter/) is sized on its own page.
+That is 23 pods and about 150 vCPUs for the online side. The pre-bid filter's lookups run inside the ad servers, a few microseconds per request, and are sized with them. Note what the `checkCaps` calls do: one small call per ad request, not per batch, so their per-call cost is most of the counting service's CPU. If that grows, the ad server can batch the cap checks of concurrent requests to the same owner. The [post filter](../post-filter/) is sized on its own page.
 
 The 100 µs per event is unverified in either direction. The prototype below showed that rule evaluation is not where the cost is: 5,000 rules took single-digit microseconds per event. It left out decode, the network, Thrift and Finagle, so only a real pod can say what an event costs end to end. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 

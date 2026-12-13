@@ -7,25 +7,41 @@ sidebar:
   order: 2
 ---
 
-The online filter answers every event while the collector waits: valid, invalid with the rule that fired, or valid but over a frequency cap. It has milliseconds and one batch to look at, so it does only what can be done from memory. Everything slower belongs to the [post filter](../post-filter/). The [overview](../overview/) shows how the two fit.
+Two filters run before anything reaches the queue. The pre-bid filter runs inside the ad server, on the ad request, so an invalid request never becomes an event at all. The online event filter answers every event while the collector waits: valid, invalid with the rule that fired, or valid but over a frequency cap. Both have microseconds to milliseconds and one request or batch to look at, so they do only what can be done from memory. Everything slower belongs to the [post filter](../post-filter/). The [overview](../overview/) shows how the three fit.
 
 ## 1. What is on the path, and what is not
 
 ```mermaid
 flowchart LR
-  EC["Event collectors"] -- "filterEvents, batch" --> F["Online filter<br/>Finatra ThriftMux"]
-  AS["Ad server"] -- "checkRequest" --> F
-  F -- "increments and cap checks,<br/>one call per owner" --> C["Counting service<br/>Finatra ThriftMux, in memory"]
+  RQ["Ad request"] --> AS["Ad server<br/>pre-bid filter in process"]
+  AS -- "checkCaps" --> C["Counting service<br/>Finatra ThriftMux, in memory"]
+  AS -- "ad served" --> EC["Event collectors"]
+  EC -- "filterEvents, batch" --> F["Online event filter<br/>Finatra ThriftMux"]
+  F -- "increments and cap checks,<br/>one call per owner" --> C
   F -- "verdicts" --> EC
-  BG["Rules, lists, flags<br/>background subscription"] -.-> F
+  EC -- "events with verdicts" --> K["Kafka"]
+  BG["Rules, lists, flags<br/>background subscription"] -.-> AS
+  BG -.-> F
   BG -.-> C
 ```
 
-On the path: the filter's memory and one routed call to the counting service. Not on the path: Kafka, the event store, the list sources, any database. Rules, lists and flags arrive in the background, on a thread of their own, and are swapped into memory whole. If that background feed stops, the filter keeps answering from the last versions it has; it never waits for a new one.
+On the event filter's path: its memory and one routed call to the counting service. Not on the path: Kafka, the event store, the list sources, any database. Rules, lists and flags arrive in the background, on a thread of their own, and are swapped into memory whole. If that background feed stops, the filter keeps answering from the last versions it has; it never waits for a new one.
 
 The collector stores each event with its verdict after the call. The filter writes nothing anywhere, so there is no write that can slow the call and no event that can be lost between verdict and storage.
 
-## 2. The checks, cheapest first
+## 2. The pre-bid filter, in the ad server
+
+The pre-bid filter runs on the ad request, before an ad is chosen. A request it refuses gets no ad, so it creates no impression, no click and nothing for the queue or the post filter to remove later. It is the cheapest place to stop invalid traffic, and the only one that saves the ad slot.
+
+**In the ad server's own process.** Its checks are the event filter's steps 1 and 2 below: reference lists and flags. Those are memory lookups that take microseconds, so the ad server holds the same versioned lists and flags itself, through a shared library and the same background subscription. A remote call to another service would add a network hop, a failure mode and a capacity tier to the serving path, all to answer a lookup that costs less than the call. The price is memory in every ad server pod, a few megabytes of lists plus the bounded flag set, and one library both sides must keep in step. The verdict records the list version, so a mismatch shows.
+
+**One remote call, for frequency caps.** Caps are state per user, so they live in the [counting service](#5-frequency-caps-online), not in the ad server. The ad server sends `checkCaps` with the user, or the device for logged-out traffic, and the candidate campaigns. The user's counting owner answers which candidates are at their cap, and the ad server leaves them out of the auction. It never puts one campaign in two slots of the same request.
+
+**Only general, confirmed findings.** A pre-bid refusal is visible to the source: it asked for an ad and got none. The MRC rules warn that visible blocking teaches the source what was detected ([compliance](../compliance/)). So the pre-bid filter uses only general flags and lists: known data centre ranges, known bots, blocked sources, keys over a clear threshold. Sophisticated findings stay silent, applied by the event filters as "not billable".
+
+**Fail open.** If `checkCaps` misses its deadline (5 ms, target), the ad server serves without it. The event filter and the post filter still keep over-cap impressions out of billing, so a timeout gives away an impression; it never overcharges an advertiser.
+
+## 3. The event filter's checks, cheapest first
 
 A batch of about 100 events (assumption) goes through the checks in this order. Each event stops at the first check that rejects it, so most invalid traffic never costs a count.
 
@@ -39,7 +55,7 @@ A batch of about 100 events (assumption) goes through the checks in this order. 
 
 Steps 1 to 3 are the general invalid traffic checks the MRC rules require before anything is billed ([compliance](../compliance/)). Running them before counting matters for frequency caps too: an impression from a data centre must not use up a real user's cap.
 
-## 3. Short-window counts
+## 4. Short-window counts
 
 The counting service holds windows up to 10 minutes in memory: 60 one-second and 10 one-minute buckets per key. Losing an instance loses at most 10 minutes of counts for its keys, which is why it needs no storage, and the post filter counts every stored event again anyway.
 
@@ -72,7 +88,7 @@ A hot key lands on one counting shard, and adding pods does nothing for it. The 
 
 A big botnet has the opposite shape: millions of lukewarm keys. It does not make a hot shard; it makes the flag set grow in every filter pod at once. Cap the flag set per pod, keep the highest-scoring keys when full, and alert well before the cap.
 
-## 4. Frequency caps, online
+## 5. Frequency caps, online
 
 A frequency cap says a user sees a campaign at most N times in a window of up to 24 hours. Online, the job is to stop the impression that goes over, fast. Exactness is the [post filter's](../post-filter/) job, so the online count may be a little wrong as long as it is never slow.
 
@@ -81,7 +97,7 @@ A frequency cap says a user sees a campaign at most N times in a window of up to
 - **Valid impressions only.** The cap is checked only for events that passed steps 1 to 3, so general invalid traffic never uses up a real user's cap, which the MRC rules require. When a count rule in step 5 then rejects an event whose cap slot was already taken, the filter puts a release in its next call to that owner.
 - **Cap settings.** Each campaign's cap and window arrive on the background subscription, like rules.
 - **Logged-out traffic.** Never key a cap on an empty user id: every logged-out impression would land on one "unknown" user, one shard, and make it the hottest key in the system. Key logged-out traffic by device, and skip the cap when there is neither.
-- **Before serving, too.** The ad server's `checkRequest` carries the candidate campaigns. The filter routes them to the user's counting owner, which answers which are at their cap from the same state, read-only. The ad server never puts one campaign in two slots of the same request. An impression still reaches the counter seconds after its serve, so a campaign can be served once more inside that gap; the impression check and the post filter keep it out of billing.
+- **Read before serving, written on impressions.** The pre-bid filter reads cap state with `checkCaps` before an ad is chosen; the event filter writes it when the impression arrives. Impressions are counted, not serves, because a served ad may never render. An impression reaches the counter seconds after its serve, so a campaign can be served once more inside that gap; the event filter and the post filter keep it out of billing.
 
 Memory, with assumed counts to replace by measurement:
 
@@ -100,7 +116,7 @@ What the online cap gets wrong, and who fixes it:
 | A counting instance restarts | Its users' cap state is gone; over-cap impressions pass | Within a minute, the feedback loop's capped pairs for those users; for billing, the post filter |
 | An impression arrives late, out of order | Counted at arrival | The post filter, which orders by server time and event id |
 
-## 5. Threading: Finagle's I/O threads are not your threads
+## 6. Threading: Finagle's I/O threads are not your threads
 
 Finagle runs one fixed pool of Netty I/O threads shared by every client and server in the process, and by default it runs your code on them: `Service.apply` and every Future callback. A connection is pinned to one I/O thread for life. Finatra is built on Finagle, so the same holds for a Finatra controller.
 
@@ -117,11 +133,11 @@ The trap is step 5 of the checks. The counting call's response arrives on a Fina
 
 I'd use the explicit pool. It makes every hop visible in code review, and the bounded queue gives a clean overload signal: when it is full, the filter rejects at once instead of queueing past the caller's deadline.
 
-The pre-bid check is the exception. Its work is a few hash lookups, microseconds, so it runs on the Netty thread with no hop at all.
+In the counting service, `checkCaps` goes through the owning shard's queue like an increment, so cap state keeps one writer and a read never races it. A read is a few array lookups. In the ad server, the pre-bid lookups run on the request thread with no hop at all.
 
 Virtual threads don't change this picture. They make blocking code cheap to run concurrently. This service is asynchronous already, and its expensive part is CPU, which no kind of thread makes cheaper.
 
-## 6. When a dependency is slow
+## 7. When a dependency is slow
 
 | Problem | What you see | What the design does |
 | --- | --- | --- |
@@ -135,15 +151,15 @@ Virtual threads don't change this picture. They make blocking code cheap to run 
 
 Finagle defaults that matter here, from its docs: a client's request timeout is unbounded by default; retries draw from a budget of about 20% of requests plus 10 a second; a server's concurrency limit is off by default; the partition-aware client does not eject a failing instance by default. Set all four.
 
-## 7. The API
+## 8. The API
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
 | `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag, rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
-| `checkRequest` (Thrift) | Ad server to filter | user, IP, device, candidate campaigns | verdict and reason, and the campaigns at their cap | Yes |
+| `checkCaps` (Thrift) | Ad server to counting service | user or device, candidate campaigns | the campaigns at their cap | Yes |
 | `countAndCheck` (Thrift) | Filter to counting service | increments, cap checks and releases for one owner | short-window counts and over-cap answers | No; the filter does not retry it |
 
-## 8. Limits
+## 9. Limits
 
 - A burst on keys owned by a restarting counting instance passes for up to 10 minutes. The post filter still removes it before billing.
 - Online cap answers can be wrong in both directions after retries and restarts. Billing never relies on them.

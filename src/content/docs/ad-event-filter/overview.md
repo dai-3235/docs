@@ -14,10 +14,10 @@ It is a design with labelled targets and assumptions, not a report on a running 
 | Page | What it covers |
 | --- | --- |
 | Overview (this page) | Requirements, the parts and how they fit, what they share |
-| [Online filter](../online-filter/) | A verdict on every event inside the call: lists, rules, short-window counts and online frequency caps, with no queue on the path |
+| [Online filter](../online-filter/) | The pre-bid filter in the ad server, and a verdict on every event before it reaches the queue: lists, rules, short-window counts and frequency caps |
 | [Tuning one pod](../one-pod/) | Kubernetes, Linux threads, the JVM and Finagle, from one pod to a measured pod count |
 | [Post filter](../post-filter/) | Counting again from stored events: 24-hour windows, exact frequency caps, sophisticated invalid traffic, the final billable set |
-| [Feedback and lists](../feedback-and-lists/) | How post-filter findings and data centre IP lists reach the online filter within a minute |
+| [Feedback and lists](../feedback-and-lists/) | How post-filter findings and data centre IP lists reach the pre-bid and online filters within a minute, and what that is worth in quality and revenue |
 | [Compliance](../compliance/) | What the MRC and IAB rules require, and which part of the system meets each one |
 
 ## 1. Purpose and users
@@ -27,7 +27,7 @@ The filter exists so that billing and reporting count only events a person plaus
 | User | What they need | When |
 | --- | --- | --- |
 | Event collectors | A verdict on each event in the batch they send | Milliseconds, in the call |
-| Ad server | Whether this user, IP or device is flagged, before it picks an ad | Milliseconds, in the call |
+| Ad server | Whether to serve this request at all, and which candidate campaigns this user has reached the cap for | Microseconds in process, plus one call for caps |
 | Billing and reporting | The final billable set: invalid traffic removed and frequency caps applied exactly | Before billing closes |
 | Advertisers and auditors | Invalid traffic totals, and how each kind was detected | With the campaign report |
 | Integrity analysts | Rule and list changes that go live without a deploy, and the counts behind a decision | Minutes |
@@ -38,21 +38,23 @@ The 600K figure is events per second into the online filter. Every other figure 
 
 ### Functional requirements
 
-1. Return a verdict for every event inside the collector's call: valid, invalid with the rule that fired, or valid but over a frequency cap.
-2. Filter general invalid traffic online with lists and parameter checks: data centre IPs, known spiders and bots, non-browser user agents, blocked sources.
-3. Count events per key (user, IP, device, ad) in short windows inside the call, and impressions per user and campaign against frequency caps.
-4. Count again from stored events: windows up to 24 hours, exact frequency caps, and sophisticated invalid traffic that needs more data than one call has.
-5. Feed post-filter findings back to the online filter, and update reference lists such as data centre IPs, within a minute.
-6. Produce the final billable set and the invalid traffic disclosures before billing closes.
+1. Before an ad is chosen, refuse requests from known invalid sources, and leave out campaigns the user has reached the cap for.
+2. Return a verdict for every event inside the collector's call: valid, invalid with the rule that fired, or valid but over a frequency cap.
+3. Filter general invalid traffic online with lists and parameter checks: data centre IPs, known spiders and bots, non-browser user agents, blocked sources.
+4. Count events per key (user, IP, device, ad) in short windows inside the call, and impressions per user and campaign against frequency caps.
+5. Count again from stored events: windows up to 24 hours, exact frequency caps, and sophisticated invalid traffic that needs more data than one call has.
+6. Feed post-filter findings back to the pre-bid and online filters, and update reference lists such as data centre IPs, within a minute.
+7. Produce the final billable set and the invalid traffic disclosures before billing closes.
 
 ### Non-functional requirements
 
 | Quality | Target | Why it matters |
 | --- | --- | --- |
 | Throughput | 600K events per second at peak, at no more than 50% CPU | The other half is for attack surges |
+| Pre-bid latency | Microseconds for lists and flags; p99 under 10 ms for the cap check (target) | It spends from the ad server's own deadline |
 | Online verdict latency | p99 under 20 ms per batch (target) | The collector is holding the events |
 | Online independence | No queue, database or remote store on the verdict path | A slow dependency must never slow the call |
-| Feedback delay | A post-filter flag or a list change enforced online within 1 minute (target) | Attacks shift faster than batch jobs run |
+| Feedback delay | A post-filter flag or a list change enforced pre-bid and online within 1 minute (target) | Attacks shift faster than batch jobs run |
 | Billing accuracy | No invalid or over-cap event billed; no valid event dropped because of a duplicate | Both are billing errors |
 | Auditability | Every verdict names its rule and the rule and list versions | An MRC audit asks for it, and so does an advertiser's dispute |
 
@@ -64,8 +66,11 @@ Machine-learned models in detail, account-level spam enforcement, refunds to adv
 
 ```mermaid
 flowchart LR
-  EC["Event collectors"] -- "filterEvents" --> ON["Online filter<br/>Finatra, in memory"]
-  ON -- "short windows and caps,<br/>routed by key" --> CS["Counting service<br/>in memory"]
+  RQ["Ad request"] --> PB["Pre-bid filter<br/>in the ad server process"]
+  PB -- "checkCaps" --> CS["Counting service<br/>in memory"]
+  PB -- "ad served" --> EC["Event collectors"]
+  EC -- "filterEvents" --> ON["Online filter<br/>Finatra, in memory"]
+  ON -- "short windows and caps,<br/>routed by key" --> CS
   ON -- "verdicts" --> EC
   EC --> ES["Stored events<br/>Kafka, then the event store"]
   ES --> ST["Post filter, streaming<br/>minutes behind"]
@@ -74,28 +79,31 @@ flowchart LR
   ST --> FB["Feedback: flags and capped pairs"]
   BA --> FB
   LS["List service<br/>data centre IPs, bots, blocklists"] --> FB
-  FB -. "within a minute,<br/>off the verdict path" .-> ON
+  FB -. "within a minute,<br/>off the verdict path" .-> PB
+  FB -.-> ON
   FB -.-> CS
 ```
 
 Three ideas carry the design:
 
-1. **Two filters, split by what they can see.** The [online filter](../online-filter/) sees one batch, now, and must answer in milliseconds. The [post filter](../post-filter/) sees every stored event, minutes or hours later, and must be exact. Each does the work that suits its view.
-2. **The online path touches nothing but memory and one routed call.** Everything the verdict needs is already in the pod, or one call away in the counting service. Kafka, the event store and the list sources all sit behind it.
-3. **A loop, not a wall.** Whatever the post filter learns, a key over a 24-hour threshold, a capped user and campaign pair, a new data centre range, comes back to the online filter as data within a minute. The next event from that source is stopped online.
+1. **Three filters, in time order.** The pre-bid filter runs on the ad request, before an ad is chosen, so an invalid request never becomes an event. The [online filter](../online-filter/) judges every event before it reaches the queue. The [post filter](../post-filter/) judges every stored event again, with hindsight, and is the only one billing relies on.
+2. **The fast paths touch nothing but memory and one routed call.** The pre-bid filter and the online filter hold lists, flags and rules in process. Frequency caps are the one thing kept elsewhere, in the counting service, because they are state per user. Kafka, the event store and the list sources all sit behind them.
+3. **A loop, not a wall.** Whatever the post filter learns, a key over a 24-hour threshold, a capped user and campaign pair, a new data centre range, comes back as data within a minute. The next request from that source is refused before an ad is spent on it.
 
-## 4. The two filters side by side
+## 4. The three filters side by side
 
-| | Online filter | Post filter |
-| --- | --- | --- |
-| Sees | One batch, plus what the feedback loop has pushed | Every stored event, in order, with hindsight |
-| Answers within | Milliseconds, inside the call | Minutes (streaming), hours (batch) |
-| Counts | Short windows up to 10 minutes; frequency caps, fast and approximate | Windows up to 24 hours; frequency caps exactly |
-| Invalid traffic | General: lists and parameter checks | General again with the latest lists, and sophisticated: patterns across users, devices and time |
-| Mistakes it may make | Double counts on retries; counts lost on a restart | None in the final batch; the streaming job may be slightly off |
-| Final for | The ad server, and the verdict stored with the event | Billing and disclosures |
+| | Pre-bid filter | Online event filter | Post filter |
+| --- | --- | --- | --- |
+| Runs | In the ad server, on the ad request | In front of the queue, on each event batch | On stored events: streaming, then batch |
+| Sees | One request, plus lists and flags | One batch, plus lists and flags | Every event, in order, with hindsight |
+| Answers within | Microseconds, plus one cap call | Milliseconds, inside the call | Minutes (streaming), hours (batch) |
+| Stops | Known invalid sources, confirmed flags, campaigns at their cap | General invalid traffic, bursts, impressions over a cap | Sophisticated invalid traffic, long-window patterns, exact cap overruns |
+| Mistakes it may make | A false block costs a real impression | Double counts on retries; counts lost on a restart | None in the final batch; the streaming job may be slightly off |
+| Final for | Whether an ad is served | The verdict stored with the event | Billing and disclosures |
 
-That split is also what the MRC rules expect: general invalid traffic removed before anything is reported or billed, and sophisticated invalid traffic allowed to be found later and removed downstream. [Compliance](../compliance/) maps each rule to a part.
+Each later filter catches what the earlier one missed, and the feedback loop moves what it catches earlier. Anything stopped pre-bid costs nothing: no ad served, no event, nothing to remove later.
+
+The split is also what the MRC rules expect: general invalid traffic removed before anything is reported or billed, and sophisticated invalid traffic allowed to be found later and removed downstream. [Compliance](../compliance/) maps each rule to a part.
 
 ## 5. What the parts share
 
@@ -103,8 +111,8 @@ That split is also what the MRC rules expect: general invalid traffic removed be
 | --- | --- | --- |
 | Labelled event | event id, server time, user, IP, device, ad, campaign, verdict, rule id, rule and list versions | The collector, after the online verdict |
 | Rule set | Versioned rule text and compiled form, on a compacted topic, held whole in every online pod | The rules API |
-| Reference lists | Versioned lists on a compacted topic, held whole in every online pod | The list service |
-| Flags and capped pairs | Compacted topics; flags held by every online pod, capped pairs by the user's counting owner | The post filter |
+| Reference lists | Versioned lists on a compacted topic, held whole in every ad server and online pod | The list service |
+| Flags and capped pairs | Compacted topics; flags held by every ad server and online pod, capped pairs by the user's counting owner | The post filter |
 | Final verdicts | One row per event in the event store | The post filter's batch pass |
 
 Server-side time is the only clock. Every window, online or offline, uses the time the collector received the event, never the client's clock, which an attacker controls.
