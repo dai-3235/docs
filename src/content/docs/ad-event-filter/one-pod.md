@@ -1,7 +1,7 @@
 ---
 title: "Tuning one pod: Kubernetes, Linux threads, the JVM and Finagle"
 description: "How to make one online filter pod run well on Kubernetes and the JVM, measure its ceiling, and only then work out how many pods 600K events per second needs."
-draft: true
+draft: false
 sidebar:
   label: Tuning one pod
   order: 3
@@ -9,15 +9,9 @@ sidebar:
 
 The [online filter](../online-filter/) is CPU-bound and latency-bound at once. A default pod spec and a default JVM image are tuned for sharing a node politely, not for that. This page starts with a single pod: what Kubernetes, Linux, the JVM and Finagle's threads have to agree on before one instance runs well. Then it scales out only as far as the measurements say.
 
-## Owner points
-
-- walk through how to design and tune it from a single pod (enable threads in linux os)
-- we use the k8s, but by default the image not configure well for high performance, i can't remember well how to config it, but you tell me the best practice, how to enable it with the best performance with high throughpoot and concurency
-- and jvm optimuation
-
 ## Step 1: the pod spec
 
-Proposal. The settings that matter:
+The settings that matter:
 
 - **Guaranteed QoS with whole CPUs.** Set requests equal to limits for CPU and memory, with an integer CPU count. With the kubelet's `static` CPU manager policy, such a container gets exclusive cores, so it is never throttled by the CFS quota or descheduled for a neighbour. The default policy is `none`, so this is a node-level change to ask for.
 - **Without exclusive cores, keep runnable threads at the core count.** Under a CPU limit, a pod with more busy threads than cores burns its quota early in each period and then sits throttled. That shows up as p99 spikes and timeouts with average CPU well under the limit.

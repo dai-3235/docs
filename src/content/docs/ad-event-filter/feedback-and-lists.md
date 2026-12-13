@@ -1,7 +1,7 @@
 ---
 title: "Feedback loop and reference lists"
 description: "How post-filter findings and reference lists such as data centre IP ranges reach every online filter pod within a minute, safely, and without touching the verdict path."
-draft: true
+draft: false
 sidebar:
   label: Feedback and lists
   order: 5
@@ -9,14 +9,7 @@ sidebar:
 
 The [post filter](../post-filter/) finds what the online filter could not see: a key over a 24-hour threshold, a capped user and campaign pair, a new range of data centre addresses. Each finding is worth more the sooner the [online filter](../online-filter/) acts on it, because until then the source is still being served. This page is how findings and reference lists get to every online pod within a minute, and how to stop a bad list from blocking real users.
 
-## Owner points
-
-- We have a feedback loop: if the post-line filter has already reached a threshold, we definitely want to update the online filter as well, because those matters.
-- We also have data center IPs, and those are going to update in real time as well.
-
 ## 1. What flows back
-
-Proposal.
 
 ```mermaid
 flowchart LR

@@ -1,7 +1,7 @@
 ---
 title: "Compliance: MRC and IAB invalid traffic rules"
 description: "What the MRC invalid traffic standards, the IAB/ABC spiders and bots list, TAG and the IAB Tech Lab specs ask of an ad event filter, and which part meets each."
-draft: true
+draft: false
 sidebar:
   label: Compliance
   order: 6
@@ -10,10 +10,6 @@ sidebar:
 Yes, compliance shapes this system, and more than it first appears. The industry standard for invalid traffic in the US is the Media Rating Council's: the Invalid Traffic Detection and Filtration Guidelines of 2015, updated by the Standards Addendum of June 2020 and an interim memo in April 2024. Accredited measurement is audited against them, and buyers rely on that. This page says what they ask for, and which part of the [system](../overview/) meets each requirement.
 
 This is a reading of public documents for design purposes, not legal or audit advice.
-
-## Owner points
-
-- Is compliance, such as IAB or any other compliance, also needed to filter out the blacklist or any sites coming from the internet?
 
 ## 1. Two kinds of invalid traffic
 

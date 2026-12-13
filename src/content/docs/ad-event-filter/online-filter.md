@@ -1,7 +1,7 @@
 ---
 title: "Online filter: a verdict on every event, in the call"
 description: "The real-time half of the ad event filter: lists, rules, short-window counts and frequency caps in memory, with Finagle threading and no queue on the path."
-draft: true
+draft: false
 sidebar:
   label: Online filter
   order: 2
@@ -9,16 +9,7 @@ sidebar:
 
 The online filter answers every event while the collector waits: valid, invalid with the rule that fired, or valid but over a frequency cap. It has milliseconds and one batch to look at, so it does only what can be done from memory. Everything slower belongs to the [post filter](../post-filter/). The [overview](../overview/) shows how the two fit.
 
-## Owner points
-
-- Online filter basically focuses on the real-time events, nothing about Kafka or anything. So once we receive the events, we'll start filtering out the invalid traffic.
-- for anything like frequency capping or similar, it has to go very quickly and filter it out if the traffic violates there.
-- how to design for the java threading, concurency ...
-- also with finagle, Finatra
-
 ## 1. What is on the path, and what is not
-
-Proposal.
 
 ```mermaid
 flowchart LR
@@ -36,7 +27,7 @@ The collector stores each event with its verdict after the call. The filter writ
 
 ## 2. The checks, cheapest first
 
-Proposal. A batch of about 100 events (assumption) goes through the checks in this order. Each event stops at the first check that rejects it, so most invalid traffic never costs a count.
+A batch of about 100 events (assumption) goes through the checks in this order. Each event stops at the first check that rejects it, so most invalid traffic never costs a count.
 
 | Step | Check | Where the data comes from | Cost |
 | --- | --- | --- | --- |
@@ -83,7 +74,7 @@ A big botnet has the opposite shape: millions of lukewarm keys. It does not make
 
 ## 4. Frequency caps, online
 
-Proposal. A frequency cap says a user sees a campaign at most N times in a window of up to 24 hours. Online, the job is to stop the impression that goes over, fast. Exactness is the [post filter's](../post-filter/) job, so the online count may be a little wrong as long as it is never slow.
+A frequency cap says a user sees a campaign at most N times in a window of up to 24 hours. Online, the job is to stop the impression that goes over, fast. Exactness is the [post filter's](../post-filter/) job, so the online count may be a little wrong as long as it is never slow.
 
 - **Same call, same owner.** Cap checks travel in the counting call the filter already makes. They are routed by user, so all of a user's campaigns sit with one owner, the same instance that holds the user's burst counts. A large campaign is never a hot key, because the campaign is not the key.
 - **Remember the last N, not a bucket ring.** For each user and campaign, the shard keeps the times of the last N impressions, where N is the cap. Any window up to 24 hours is then answered by counting how many of those fall inside it. Most pairs see one or two impressions a day, so most entries are tiny.
