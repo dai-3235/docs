@@ -58,7 +58,7 @@ Each pass runs the same steps over its hours:
 5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by serve time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
 6. **Write final verdicts**, one row per event with its reason and the rule and list versions, and the disclosure totals.
 
-The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and finalises the day's spend (by 06:00 the next day, target). Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
+The hourly pass gives provisional numbers for reports. Budget pacing does not wait for it: it steers on a streaming spend counter, seconds behind, and the batch passes correct spend afterwards. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and finalises the day's spend (by 06:00 the next day, target). Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
 
 ### How billing actually closes
 
