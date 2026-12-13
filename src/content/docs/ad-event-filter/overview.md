@@ -1,13 +1,13 @@
 ---
 title: "Ad event filter: system overview"
-description: "A system design for filtering invalid ad traffic at 600K events per second: the online filter, the post filter, the feedback loop between them, and compliance."
+description: "A system design for filtering invalid ad traffic at 600K ad requests per second: the online filter, the post filter, the feedback loop between them, and compliance."
 draft: false
 sidebar:
   label: Overview
   order: 1
 ---
 
-An advertiser pays for every impression and click, and some of those come from bots, click farms, data centres and scripted accounts. If those events reach billing, the advertiser pays for nothing and stops trusting the numbers. This series designs the system that keeps them out, while the event stream peaks at 600,000 events per second.
+An advertiser pays for every impression and click, and some of those come from bots, click farms, data centres and scripted accounts. If those events reach billing, the advertiser pays for nothing and stops trusting the numbers. This series designs the system that keeps them out, while ad requests peak at 600,000 a second, with about as many events.
 
 It is a design with labelled targets and assumptions, not a report on a running system. Each page can be walked through on its own in about 45 minutes:
 
@@ -20,6 +20,7 @@ It is a design with labelled targets and assumptions, not a report on a running 
 | [Late events and dedupe](../late-events/) | Signed event identity, two clocks, deduplication at every layer, and late events judged against final verdicts |
 | [Feedback and lists](../feedback-and-lists/) | How post-filter findings and data centre IP lists reach the pre-bid and online filters within a minute, and what that is worth in quality and revenue |
 | [Compliance](../compliance/) | What the MRC and IAB rules require, and which part of the system meets each one |
+| [Non-functional requirements](../non-functional/) | Scale, the 40 ms latency budget, SLAs for online and offline services, failover across data centres, and monitoring |
 
 ## 1. Purpose and users
 
@@ -35,7 +36,7 @@ The filter exists so that billing and reporting count only events a person plaus
 
 ## 2. Requirements
 
-The 600K figure is events per second into the online filter. Every other figure is a target or an assumption.
+The 600K figure is ad requests per second at peak, with about as many events (assumption). Every other figure is a target or an assumption. [Non-functional requirements](../non-functional/) works through scale, latency, SLAs, failover and monitoring in detail.
 
 ### Functional requirements
 
@@ -51,9 +52,10 @@ The 600K figure is events per second into the online filter. Every other figure 
 
 | Quality | Target | Why it matters |
 | --- | --- | --- |
-| Throughput | 600K events per second at peak, at no more than 50% CPU | The other half is for attack surges |
+| Throughput | 600K ad requests and about 600K events per second at peak, at no more than 50% CPU | The other half is for attack surges and a lost data centre |
 | Pre-bid latency | Microseconds for lists and flags; p99 under 10 ms for the cap check (target) | It spends from the ad server's own deadline |
-| Online verdict latency | p99 under 20 ms per batch (target) | The collector is holding the events |
+| Online verdict latency | p99 under 40 ms per batch (target) | The collector is holding the events |
+| Availability | 99.99% for the pre-bid and online filters, which fail open; the final batch pass done before billing close on 99.9% of days (targets) | Serving must never stop for filtering; billing must never close on provisional numbers |
 | Online independence | No queue, database or remote store on the verdict path | A slow dependency must never slow the call |
 | Feedback delay | A post-filter flag or a list change enforced pre-bid and online within 1 minute (target) | Attacks shift faster than batch jobs run |
 | Billing accuracy | No invalid or over-cap event billed; no valid event dropped because of a duplicate | Both are billing errors |

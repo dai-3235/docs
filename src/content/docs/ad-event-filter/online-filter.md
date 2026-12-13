@@ -39,7 +39,7 @@ The pre-bid filter runs on the ad request, before an ad is chosen. A request it 
 
 **Only general, confirmed findings.** A pre-bid refusal is visible to the source: it asked for an ad and got none. The MRC rules warn that visible blocking teaches the source what was detected ([compliance](../compliance/)). So the pre-bid filter uses only general flags and lists: known data centre ranges, known bots, blocked sources, keys over a clear threshold. Sophisticated findings stay silent, applied by the event filters as "not billable".
 
-**Fail open.** If `checkCaps` misses its deadline (5 ms, target), the ad server serves without it. The event filter and the post filter still keep over-cap impressions out of billing, so a timeout gives away an impression; it never overcharges an advertiser.
+**Fail open.** `checkCaps` is read-only, so the ad server hedges it with a Finagle backup request, which cuts the tail from network and connection stalls. If it still misses its deadline (5 ms, target), the ad server serves without it. The event filter and the post filter still keep over-cap impressions out of billing, so a timeout gives away an impression; it never overcharges an advertiser.
 
 ## 3. The event filter's checks, cheapest first
 

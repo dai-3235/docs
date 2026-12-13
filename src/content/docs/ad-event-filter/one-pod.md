@@ -1,6 +1,6 @@
 ---
 title: "Tuning one pod: Kubernetes, Linux threads, the JVM and Finagle"
-description: "How to make one online filter pod run well on Kubernetes and the JVM, measure its ceiling, and only then work out how many pods 600K events per second needs."
+description: "How to make one online filter pod run well on Kubernetes and the JVM, measure its ceiling, and only then work out how many pods 600K ad requests per second need."
 draft: false
 sidebar:
   label: Tuning one pod
@@ -28,7 +28,7 @@ The JVM is container-aware by default on Linux: it reads the pod's CPU and memor
 - **Heap.** By default the maximum heap is 25% of the container's memory, a quarter of what you paid for. Set `-XX:MaxRAMPercentage` to about 60 to 70, leaving the rest for Netty's direct buffers, thread stacks, metaspace and the code cache.
 - **Fixed heap.** Set the initial heap equal to the maximum and add `-XX:+AlwaysPreTouch`, so the heap is faulted in at startup, not during the first traffic peak.
 - **CPU count.** Set `-XX:ActiveProcessorCount` to the pod's CPUs. It sizes GC and `ForkJoinPool` threads, and Netty and Finagle size their defaults from it. Then set every pool explicitly anyway.
-- **Collector.** A low-pause collector on the filter and the counting service: Generational ZGC (`-XX:+UseZGC`, plus `-XX:+ZGenerational` on JDK 21). It trades some CPU and heap headroom for pauses short enough to disappear inside a 20 ms budget.
+- **Collector.** A low-pause collector on the filter and the counting service: Generational ZGC (`-XX:+UseZGC`, plus `-XX:+ZGenerational` on JDK 21). It trades some CPU and heap headroom for pauses short enough to disappear inside a 40 ms budget.
 - **Allocation.** At this rate GC cost is bytes allocated per event. Decode into reused buffers, keep counts in primitive arrays, avoid boxing in the flag and count maps, and measure allocation per event before tuning the collector.
 - **Exit on OOM.** Let an out-of-memory error kill the process, so Kubernetes restarts a clean pod instead of leaving a half-alive one in the hash ring.
 - **Native transport.** Finagle uses Linux's native epoll transport by default when it is available. Use a glibc-based image and check the startup log that it loaded.
@@ -56,9 +56,9 @@ Worked example, with assumed costs to replace by measurement:
 | Tier | Load | CPU per unit (assumption) | Cores at 100% | At 50% | Pods |
 | --- | --- | --- | --- | --- | --- |
 | Online event filter | 600K events/s | 100 µs per event | 60 | 120 | 15 × 8 vCPU, 8 GiB |
-| Counting service | 1.2M increments and 400K cap checks/s in 24K calls/s, plus 200K `checkCaps` calls/s from ad servers | 2 µs per increment or check, 50 µs per call | 14 | 29 | 8 × 4 vCPU, 16 GiB; CPU and cap memory both land here |
+| Counting service | 1.2M increments and 400K cap checks/s in 24K calls/s, plus 600K `checkCaps` calls/s from ad servers | 2 µs per increment or check, 50 µs per call | 34 | 69 | 18 × 4 vCPU, 10 GiB; the `checkCaps` calls are most of it |
 
-That is 23 pods and about 150 vCPUs for the online side. The pre-bid filter's lookups run inside the ad servers, a few microseconds per request, and are sized with them. Note what the `checkCaps` calls do: one small call per ad request, not per batch, so their per-call cost is most of the counting service's CPU. If that grows, the ad server can batch the cap checks of concurrent requests to the same owner. The [post filter](../post-filter/) is sized on its own page.
+That is 33 pods and about 190 vCPUs for the online side, at 600K ad requests and about 600K events a second. The pre-bid filter's lookups run inside the ad servers, a few microseconds per request, and are sized with them. Note what the `checkCaps` calls do: one small call per ad request, not per batch, so their per-call cost is most of the counting service's CPU. Measure that per-call cost first; if it holds near 50 µs, batching the cap checks of concurrent requests to the same owner is the next saving. Hedging `checkCaps` ([non-functional requirements](../non-functional/)) adds a few percent on top. The [post filter](../post-filter/) is sized on its own page.
 
 The 100 µs per event is unverified in either direction. The prototype below showed that rule evaluation is not where the cost is: 5,000 rules took single-digit microseconds per event. It left out decode, the network, Thrift and Finagle, so only a real pod can say what an event costs end to end. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 
