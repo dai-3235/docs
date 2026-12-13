@@ -27,7 +27,7 @@ flowchart LR
 | --- | --- | --- |
 | Purpose | Find keys over long-window thresholds, and capped user and campaign pairs, fast enough to stop them online | Decide every event's final verdict, exactly, before billing closes |
 | Reads | The labelled events topic, seconds behind | The event store: hourly partitions, plus the previous day for 24-hour windows |
-| Exactness | At least once; a duplicate can flag a key slightly early | Exact: distinct event ids, ordered by server time and event id |
+| Exactness | At least once; a duplicate can flag a key slightly early | Exact: distinct event ids, ordered by serve time and event id |
 | Output | Flags and capped pairs, to the [feedback loop](../feedback-and-lists/) | Final verdicts, invalid traffic disclosures, and findings for the feedback loop |
 | Runs | Always | Hourly, provisional; then a final daily pass |
 
@@ -40,24 +40,25 @@ Kafka Streams, reading the labelled events topic.
 - **What it counts.** Events the online filter judged valid or partial, per user, IP, device and ad, in 60 one-minute and 24 one-hour buckets, up to the longest window, 24 hours. Events already judged invalid are skipped: they are already stopped, and the hottest keys are nearly always among them.
 - **Combine before repartitioning.** The topic is keyed by user. Counting by IP, device and ad needs a repartition by `(dimension, key)`, four records per event. Each task combines its counts per key per minute in memory and flushes once a minute, so a hot key sends one record a minute per task, not one per event.
 - **State.** RocksDB stores with changelog topics and a standby per task. Twenty-four hours of state cannot be rebuilt by replay in any useful time.
-- **Count by server time.** After a lag, the job drains a backlog in seconds. Counted by arrival time, every key would look like an attack.
+- **Count by serve time, with a grace period.** After a lag, the job drains a backlog in seconds; counted by arrival time, every key would look like an attack. Events later than the grace period are left to the batch.
+- **Deduplicate locally.** Copies of one event share a user, so they land on the same partition; rotating Bloom filters drop them ([late events and dedupe](../late-events/)).
 - **Capped pairs.** Per user, the last N impression times per capped campaign, as the online filter keeps them. When a pair reaches its cap, the job publishes it, keyed by user, with the time the oldest counted impression leaves the window. A restarted counting instance reloads its users' capped pairs from that topic.
 - **Rebalances.** Static membership (`group.instance.id`) and the cooperative sticky assignor, so a rolling restart does not move every task; standbys so a move lands on a warm copy.
 
 ## 3. The batch pass
 
-Spark over the event store. The event store is assumed to be columnar files on object storage, partitioned by hour of server time; any store that can be scanned by hour and shuffled by user works.
+Spark over the event store. The event store is assumed to be columnar files on object storage, partitioned by hour of receive time, so a finished hour is never rewritten; any store that can be scanned by hour and shuffled by user works.
 
 Each pass runs the same steps over its hours:
 
-1. **Deduplicate** by event id. A retried batch and a collector that stored an event twice both disappear here.
+1. **Deduplicate** by event id, keeping the earliest receive time. A retried batch and a collector that stored an event twice both disappear here, and late copies are anti-joined against earlier days' final verdicts.
 2. **General invalid traffic again**, with the newest lists. An IP range added to the data centre list at noon also removes the morning's events from that range. Each removal records the list version that caught it.
 3. **Long-window counts**, exact, up to 24 hours, by user, IP, device and ad. The previous day's last 24 hours come from a small carry-over table, not a rescan.
 4. **Sophisticated invalid traffic.** Patterns no single call can see: many users on one device, one user hopping between distant locations in minutes, clicks without a preceding impression, click timing too regular for a person, installs from device farms. These are models and joins over the whole day, which is why they live here.
-5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by server time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
+5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by serve time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
 6. **Write final verdicts**, one row per event with its reason and the rule and list versions, and the disclosure totals.
 
-The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and before billing closes. Its verdicts replace the online ones for billing.
+The hourly pass gives provisional numbers for pacing and reports. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and before billing closes. Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
 
 Steps 2 to 4 run before step 5, so only valid impressions count toward a cap. A flag-based online rejection is not taken on trust either: the batch judges every event again from its own fields, so a false online flag costs revenue online but not in the final billable set.
 
@@ -89,7 +90,7 @@ Partitions are the one thing sized up front. Adding partitions to the labelled e
 | Problem | What you see | What the design does |
 | --- | --- | --- |
 | Streaming job falls behind | Flags arrive late; attacks run longer online | Alert on lag in minutes against the feedback target. Billing is not affected |
-| Catch-up false positives | A backlog drained in seconds looks like a burst | Count by server time only |
+| Catch-up false positives | A backlog drained in seconds looks like a burst | Count by serve time only |
 | Rebalance storms | Each deploy moves tasks and stalls flags | Static membership, cooperative assignor, standbys |
 | Final pass late for billing close | Billing would close on provisional numbers | Alert on the pass's start and progress against the close time; size for the worst day, not the average |
 | A bad list version | The batch removes real traffic in bulk | Final verdicts keep the list version, so a rerun with the fixed list restores them before billing closes |

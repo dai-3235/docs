@@ -4,7 +4,7 @@ description: "How post-filter findings and reference lists such as data centre I
 draft: false
 sidebar:
   label: Feedback and lists
-  order: 5
+  order: 6
 ---
 
 The [post filter](../post-filter/) finds what the fast filters could not see: a key over a 24-hour threshold, a capped user and campaign pair, a new range of data centre addresses. Each finding is worth more the sooner the [pre-bid and online filters](../online-filter/) act on it, because until then the source is still being served ads. This page is how findings and reference lists reach every ad server and online pod within a minute, how to stop a bad list from blocking real users, and what the loop is worth in quality and revenue.
