@@ -435,7 +435,7 @@ Worked example, with assumed costs to replace by measurement:
 
 That is 30 pods and about 200 vCPUs, plus the Kafka cluster, sized on its own.
 
-Treat the 100 µs per event as an upper bound, not a guess at the middle. The prototype in section 12 evaluated 5,000 rules in single-digit microseconds per event, so most of the real cost will be decode, the network and Finagle, which only a real pod can measure. If that holds, the filter tier is several times smaller than this table. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
+The 100 µs per event is unverified in either direction. The prototype in section 12 showed that rule evaluation is not where the cost is: 5,000 rules took single-digit microseconds per event. It left out decode, the network, Thrift and Finagle, so only a real pod can say what an event costs end to end. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 
 ### Step 5: partitions, the one thing sized up front
 
@@ -465,16 +465,16 @@ Proposal.
 
 ### What a prototype showed
 
-A throwaway prototype of the filter's threading and the counting shards, in plain Java with no dependencies, is on the [`prototype/event-filter`](https://github.com/dai-3235/docs/tree/prototype/event-filter/prototypes/event-filter) branch. It leaves out the network, Thrift, Finagle and Kafka, so it checks the concurrency design and the cost of the work, not the platform. One run on a 10-core laptop:
+A throwaway prototype of the filter's threading and the counting shards, in plain Java with no dependencies, is on the [`prototype/event-filter`](https://github.com/dai-3235/docs/tree/prototype/event-filter/prototypes/event-filter) branch. It leaves out the network, Thrift, Finagle and Kafka, so it checks the concurrency design and the cost of the rule work, not the platform. One run on a 10-core laptop, plus a control run with the counting tables pre-sized:
 
 | Question | Result | What it changes |
 | --- | --- | --- |
 | Does the bucket ring count correctly, with late events? | 0 mismatches against a slow reference over 8,000 queries | Nothing |
 | Do single-writer shards lose updates? | None; a shared store without locks lost about 320,000 of 1.6 million | Nothing; the unlocked version shows why the rule exists |
 | Single-writer shards against lock stripes | 12.6M against 9.7M increments a second with even keys; 30.9M against 20.1M with 90% hot keys | Confirms the choice, and the gap widens under attack |
-| Cost of evaluation | 0.14 µs per event with 50 rules; single-digit µs with 5,000 | The 100 µs planning figure is an upper bound (section 11) |
-| Does evaluating on the I/O thread hurt? | Not with cheap rules. With 5,000 rules at 200K events a second, p99 15.5 ms, against 0.75 ms for the evaluation pool at twice the load | The trap is real exactly when rules are heavy |
-| What made p99 spike? | Every spike, 133 to 153 ms, came in a run where a counting table resized | A new row in the production table (section 5) |
+| Cost of rule evaluation | 0.14 µs per event with 50 rules; single-digit µs with 5,000 | Rules are not the cost; the end-to-end cost per event is still unmeasured (section 11) |
+| Does evaluating on the I/O threads hurt? | Not with cheap rules. With 5,000 rules at 200K events a second, evaluation on 2 I/O threads had p99 7.7 ms; the design's 2 I/O plus 6 evaluation threads 2.2 ms; evaluation on 6 I/O threads 1.85 ms | In the prototype the harm is CPU work squeezed onto a small pool. Finagle's extra cost, a connection pinned to one I/O thread that also does its network work, is not modelled; that argument rests on Finagle's docs |
+| What made p99 spike? | Every spike, 133 to 153 ms, came in a run where a counting table resized. With the tables pre-sized, no resizes and no spike | A new row in the production table (section 5) |
 | Memory per short-window key | 624 bytes, about twice the estimate | Section 4 |
 
 Every figure is one run on one laptop, and the laptop's efficiency cores made low load look slower than high load. Run it three times, then run its load test against a real pod.
@@ -489,19 +489,20 @@ Every figure is one run on one laptop, and the laptop's efficiency cores made lo
 
 ## How this compares
 
-Four published systems that count at scale, and what each says about this design. Each row uses only what the source states.
+Four published systems that count at scale, and what each says about this design. The "What it does" column uses only what the source states; the last two columns are this design's reading of it.
 
 | System | What it does | What it confirms | What it changes |
 | --- | --- | --- | --- |
 | Netflix's distributed counter, as reported by InfoQ (Netflix's own post could not be read for this draft) | Offers best-effort counting on EVCache, for low latency and cost, and eventually consistent counting that logs each count as an immutable event with an idempotency key and rolls the events up in time windows in the background. InfoQ reports close to 75,000 count requests a second with single-digit millisecond latency | Two tiers that trade accuracy for speed, as here: a fast in-memory tier and a durable event-driven one | Idempotency keys make retries safe. A key per `filterEvents` batch would stop retried calls double-counting, if exact short-window counts ever matter |
 | Uber's ad event processing (2021) | Aggregates ad events in one-minute tumbling windows on Flink and Kafka with exactly-once semantics: transactional writes, `read_committed` reads and checkpoints every 2 minutes, because double-counted clicks overcharge advertisers. Each aggregate carries a UUID that downstream stores use to deduplicate | Kafka for the slow, durable path, with windows on server-side time buckets | This design is at-least-once because its counts are fraud thresholds, not invoices. Its corrections do reach billing, so each correction needs a unique id that billing deduplicates on, as Uber's aggregates have |
 | Cloudflare's rate limiting (2017) | Counts in an isolated system inside each data centre, because sending every counter to one central point has far too much latency. It keeps counters in memcache and approximates a sliding window from two fixed-window counters, wrongly allowing or limiting 0.003% of 400 million requests in their analysis. Increments are asynchronous, and mitigation state is cached in server memory | Count near the traffic, never centrally on the request path; keep the decision (flags) in local memory | The short tier could keep two counters per key instead of 70 buckets, about 35 times less memory for a small, measured error. That is the next step when short-window memory becomes the limit |
-| Envoy's rate limit service (open source) | A Go and gRPC service on the request path with counters in Redis and per-second to per-day limits. It optionally caches keys already over the limit locally so it stops asking Redis about them, and can stop incrementing a key once it is over the limit. On a missed deadline it returns an error and the caller applies its failure mode, allowing the request by default | Fail open on the request path; stop counting keys that are already over the limit, the same defence as skipping flagged keys here | A shared Redis store is the right design at moderate rates, and much simpler. This design's single-writer counting service is only worth it at rates where Redis round trips and hot Redis shards become the bottleneck |
+| Envoy's rate limit service (open source) | A Go and gRPC service on the request path with counters in Redis and per-second to per-day limits. It optionally keeps a local cache of keys already over the limit, so it stops reading Redis for them. On a missed deadline it returns an error and the caller applies its failure mode, allowing the request by default | Fail open on the request path; remember locally which keys are already over the limit, the same idea as the in-memory flag set and skipping flagged keys here | A shared Redis store is the right design at moderate rates, and much simpler. This design's single-writer counting service is only worth it at rates where Redis round trips and hot Redis shards become the bottleneck |
 
 The pattern across all four: nobody puts an exact, globally consistent count on the request path. They either count locally and accept a small error, or count durably and accept delay. This design does both, split by window length.
 
 ## Open questions
 
+- Netflix's row rests on InfoQ's report, because Netflix's own post could not be read automatically. Verify it against Netflix's post, or drop the row, before publishing.
 - Do collectors send batches, and of roughly what size? Section 11 shows why it matters.
 - Do collectors write events with verdicts to Kafka, as drafted, or does the filter write them?
 - Which dimensions need short-window counts inside the call? The draft assumes user and IP.
