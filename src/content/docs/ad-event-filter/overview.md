@@ -17,6 +17,7 @@ It is a design with labelled targets and assumptions, not a report on a running 
 | [Online filter](../online-filter/) | The pre-bid filter in the ad server, and a verdict on every event before it reaches the queue: lists, rules, short-window counts and frequency caps |
 | [Tuning one pod](../one-pod/) | Kubernetes, Linux threads, the JVM and Finagle, from one pod to a measured pod count |
 | [Post filter](../post-filter/) | Counting again from stored events: 24-hour windows, exact frequency caps, sophisticated invalid traffic, the final billable set |
+| [Late events and dedupe](../late-events/) | Signed event identity, two clocks, deduplication at every layer, and late events judged against final verdicts |
 | [Feedback and lists](../feedback-and-lists/) | How post-filter findings and data centre IP lists reach the pre-bid and online filters within a minute, and what that is worth in quality and revenue |
 | [Compliance](../compliance/) | What the MRC and IAB rules require, and which part of the system meets each one |
 
@@ -109,13 +110,13 @@ The split is also what the MRC rules expect: general invalid traffic removed bef
 
 | Shared thing | Contents | Written by |
 | --- | --- | --- |
-| Labelled event | event id, server time, user, IP, device, ad, campaign, verdict, rule id, rule and list versions | The collector, after the online verdict |
+| Labelled event | signed event id, serve time, receive time, user, IP, device, ad, campaign, verdict, rule id, rule and list versions | The collector, after the online verdict |
 | Rule set | Versioned rule text and compiled form, on a compacted topic, held whole in every online pod | The rules API |
 | Reference lists | Versioned lists on a compacted topic, held whole in every ad server and online pod | The list service |
 | Flags and capped pairs | Compacted topics; flags held by every ad server and online pod, capped pairs by the user's counting owner | The post filter |
 | Final verdicts | One row per event in the event store | The post filter's batch pass |
 
-Server-side time is the only clock. Every window, online or offline, uses the time the collector received the event, never the client's clock, which an attacker controls.
+There are two clocks, and neither is the client's, which an attacker controls. Serve time, signed into the impression id by the ad server, places an event in its windows and its day. Receive time, set by the collector, says how late it arrived. [Late events and dedupe](../late-events/) explains both.
 
 ## 6. How this compares
 

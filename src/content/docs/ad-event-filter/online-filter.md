@@ -47,6 +47,7 @@ A batch of about 100 events (assumption) goes through the checks in this order. 
 
 | Step | Check | Where the data comes from | Cost |
 | --- | --- | --- | --- |
+| 0 | Signed impression id: a forged or altered token, or a click with no valid impression | The HMAC key, held in memory ([late events and dedupe](../late-events/)) | One HMAC |
 | 1 | Reference lists: data centre IP ranges, known spiders and bots, non-browser user agents, blocked sites and apps | The [list service](../feedback-and-lists/), held whole in memory | A binary search over sorted IP ranges and one pass of a compiled string matcher |
 | 2 | Flags: users, IPs and devices the post filter caught | The [feedback loop](../feedback-and-lists/), held whole in memory | One hash lookup per dimension |
 | 3 | Stateless rules: field checks, impossible combinations, invalid placements such as a 0x0 ad | The rule set, compiled | Microseconds |
@@ -104,7 +105,7 @@ Memory, with assumed counts to replace by measurement:
 | State | Active (assumption) | Bytes | Total |
 | --- | --- | --- | --- |
 | Short windows, user and IP | 20 million keys, 20% with a full bucket ring | about 624 per full key, measured in the prototype | about 4 GB |
-| Frequency caps | 200 million users, 6 capped campaigns each | about 16 per pair (campaign id, two 4-byte times), 48 per user | about 29 GB, budget 60 GB |
+| Frequency caps | 200 million users, 6 capped campaigns each | about 24 per pair (campaign id, two entries of a 4-byte time and a 4-byte id hash), 48 per user | about 38 GB, budget 80 GB |
 
 The budget is twice the estimate because the prototype's full keys came out at twice the estimate too. Both kinds of state live in primitive arrays per shard, never in a map of boxed objects, which would be several times larger and give the collector millions of objects to trace.
 
@@ -112,9 +113,9 @@ What the online cap gets wrong, and who fixes it:
 
 | Case | Online effect | Fixed by |
 | --- | --- | --- |
-| A collector retries a batch | The impressions count twice; a valid one may be marked over the cap | The post filter, which counts distinct event ids |
+| A collector retries a batch | Mostly caught: each cap entry keeps a hash of its impression id, so the retried impression is skipped | The post filter, which counts distinct event ids |
 | A counting instance restarts | Its users' cap state is gone; over-cap impressions pass | Within a minute, the feedback loop's capped pairs for those users; for billing, the post filter |
-| An impression arrives late, out of order | Counted at arrival | The post filter, which orders by server time and event id |
+| An impression arrives late, out of order | Counted at its serve time if still inside the cap window | The post filter, which judges it against final verdicts ([late events](../late-events/)) |
 
 ## 6. Threading: Finagle's I/O threads are not your threads
 
