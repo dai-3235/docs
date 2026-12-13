@@ -37,7 +37,7 @@ I'd serve billing first. The pre-bid check saves serving cost but needs the post
 - design large scale in social media with 600K qps
 - TODO: The few things it must do, and what it must never get wrong.
 
-The 600K figure is events per second flowing into the filter, not synchronous request QPS.
+Proposal. The 600K figure is events per second flowing into the filter, not synchronous request QPS. Every other target below is a placeholder for the owner to confirm or replace.
 
 ### Functional requirements
 
@@ -104,12 +104,12 @@ Proposal.
 | --- | --- | --- | --- |
 | Ad event | event id, time, user, IP, device, ad, type | Event stream, kept a few days | Replay after a bad rule or a crash |
 | Labelled event | event id, label, rule id, rule set version | Event stream | Billing reads it; the version makes a label explainable later |
-| Count increment | dimension, key, window bucket, delta | Event stream, short retention | Moves counting to the worker that owns the key |
+| Count increment | dimension, key, window bucket, delta | Event stream, retention at least the longest rule window | Moves counting to the worker that owns the key |
 | Window counts | dimension, key, ring of per-second buckets | Counter worker memory only | Rebuilt from the increment stream on restart |
 | Flag | dimension, key, rule id, expires at | Compacted stream and key-value store | Every reader holds the whole set in memory |
 | Rule set | version, compiled rules | Key-value store, pushed on change | One version is live everywhere at a time |
 
-Counts are deliberately memory only. They are short-lived and rebuildable from a few minutes of increments, so a database for them would add a network hop per event and buy nothing.
+Counts are deliberately memory only. They are short-lived and rebuildable by replaying one longest window of increments, so a database for them would add a network hop per event and buy nothing.
 
 ## 5. The core flow, from start to finish
 
@@ -329,9 +329,10 @@ Proposal.
 
 ## Open questions
 
+- Did events reach the filter through a stream consumer, as drafted, or through a Finatra endpoint taking event batches over Thrift or HTTP? The answer decides whether Finagle's Netty threads sit on the 600K hot path.
 - Owner point 4: which Linux and JVM settings actually needed changing to "enable threads"? The draft lists the usual suspects (pid limits, `nproc`, file descriptors, CPU count) as proposals.
-- Did events reach the filter through a stream consumer, as drafted, or through a Finatra endpoint taking event batches over Thrift or HTTP?
 - Did the filter call the counting service synchronously, or did counts flow asynchronously as drafted?
+- Replace or confirm the targets in section 2 and the 20K events per second per pod assumption.
 - Must counts be exact, or is a small overcount on replay acceptable?
 - Should the pre-bid check be in this post, or its own post?
 - Sections 1, 7 and 8 are thin for a 45 minute walk. Merge them into Requirements and Workflows, as in other system design posts?
