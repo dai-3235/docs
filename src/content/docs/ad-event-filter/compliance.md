@@ -4,7 +4,7 @@ description: "What the MRC invalid traffic standards, the IAB/ABC spiders and bo
 draft: false
 sidebar:
   label: Compliance
-  order: 7
+  order: 8
 ---
 
 Yes, compliance shapes this system, and more than it first appears. The industry standard for invalid traffic in the US is the Media Rating Council's: the Invalid Traffic Detection and Filtration Guidelines of 2015, updated by the Standards Addendum of June 2020 and an interim memo in April 2024. Accredited measurement is audited against them, and buyers rely on that. This page says what they ask for, and which part of the [system](../overview/) meets each requirement.

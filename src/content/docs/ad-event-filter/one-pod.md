@@ -4,7 +4,7 @@ description: "How to make one online filter pod run well on Kubernetes and the J
 draft: false
 sidebar:
   label: Tuning one pod
-  order: 3
+  order: 4
 ---
 
 The [online filter](../online-filter/) is CPU-bound and latency-bound at once. A default pod spec and a default JVM image are tuned for sharing a node politely, not for that. This page starts with a single pod: what Kubernetes, Linux, the JVM and Finagle's threads have to agree on before one instance runs well. Then it scales out only as far as the measurements say.

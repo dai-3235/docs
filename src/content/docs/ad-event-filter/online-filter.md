@@ -4,7 +4,7 @@ description: "The real-time half of the ad event filter: lists, rules, short-win
 draft: false
 sidebar:
   label: Online filter
-  order: 2
+  order: 3
 ---
 
 Two filters run before anything reaches the queue. The pre-bid filter runs inside the ad server, on the ad request, so an invalid request never becomes an event at all. The online event filter answers every event while the collector waits: valid, invalid with the rule that fired, or valid but over a frequency cap. Both have microseconds to milliseconds and one request or batch to look at, so they do only what can be done from memory. Everything slower belongs to the [post filter](../post-filter/). The [overview](../overview/) shows how the three fit.
@@ -159,6 +159,8 @@ Finagle defaults that matter here, from its docs: a client's request timeout is 
 | `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag, rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
 | `checkCaps` (Thrift) | Ad server to counting service | user or device, candidate campaigns | the campaigns at their cap | Yes |
 | `countAndCheck` (Thrift) | Filter to counting service | increments, cap checks and releases for one owner | short-window counts and over-cap answers | No; the filter does not retry it |
+
+The full contracts, deadlines and the admin APIs are on the [API design](../api-design/) page.
 
 ## 9. Limits
 
