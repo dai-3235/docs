@@ -8,9 +8,9 @@ draft: true
 protected: false
 ---
 
-An advertiser pays for every impression and click, and some of those come from bots, click farms and scripted accounts. If the bad events reach billing, the advertiser pays for nothing and stops trusting the numbers. The filter has to label every ad event as valid or invalid within seconds, while the stream peaks at 600,000 events per second.
+An advertiser pays for every impression and click, and some of those come from bots, click farms and scripted accounts. If the bad events reach billing, the advertiser pays for nothing and stops trusting the numbers. The filter has to decide on every ad event as it happens, valid or invalid, while the stream peaks at 600,000 events per second.
 
-This post designs that filter on the JVM with Finagle and Finatra. It starts with a single pod: what the Linux box, the JVM and Finagle's threads have to agree on before one instance runs well. Then it scales out only as far as measurements demand. It is a design with labelled targets and assumptions, not a report on a running system.
+This post designs that filter on the JVM with Finagle and Finatra. It starts with a single pod: what Kubernetes, the Linux box, the JVM and Finagle's threads have to agree on before one instance runs well. Then it scales out only as far as measurements demand. It is a design with labelled targets and assumptions, not a report on a running system.
 
 ## 1. Purpose and users
 
@@ -20,15 +20,14 @@ This post designs that filter on the JVM with Finagle and Finatra. It starts wit
 
 **Draft**
 
-Proposal. The filter exists so that billing and reporting only count events a person plausibly caused.
+Proposal. The filter exists so that billing and reporting only count events a person plausibly caused, and so the ad server stops spending on bots.
 
 | User | What they need | When |
 | --- | --- | --- |
-| Billing and reporting pipelines | A label on every event, with a reason | Seconds after the event |
-| Ad server | A yes or no on "is this request likely a bot?" before it picks an ad | Inside the ad request, a few milliseconds |
+| Event collectors | A verdict on each event in the batch they send | Milliseconds, in the call |
+| Ad server | A yes or no on "is this request likely a bot?" before it picks an ad | Milliseconds, in the call |
+| Billing and reporting | Every event stored with its verdict, plus corrections from long-window rules | Before billing closes |
 | Integrity analysts | Rule changes that go live without a deploy, and the counts behind a decision | Minutes |
-
-I'd serve billing first. The pre-bid check saves serving cost but needs the post-hoc filter's counts to work at all, so it is the second step, not the first.
 
 ## 2. Requirements
 
@@ -37,24 +36,25 @@ I'd serve billing first. The pre-bid check saves serving cost but needs the post
 - design large scale in social media with 600K qps
 - TODO: The few things it must do, and what it must never get wrong.
 
-Proposal. The 600K figure is events per second flowing into the filter, not synchronous request QPS. Every other target below is a placeholder for the owner to confirm or replace.
+Proposal. The 600K figure is events per second into the filter. Every other target below is a placeholder for the owner to confirm or replace.
 
 ### Functional requirements
 
-1. Read every ad event (impression, click, video view, engagement) from the event stream and emit it again with a label: valid, or invalid with the rule that fired.
-2. Count events per key over sliding windows on several dimensions: user, IP, device and ad.
-3. Flag a key when its count breaches a rule's threshold, and label that key's later events by the flag.
-4. Evaluate rules written in a small expression language, and load a new rule set without a restart.
-5. Answer a pre-bid check from the ad server: is this user, IP or device currently flagged?
+1. Take batches of ad events over a synchronous Finatra endpoint and return a verdict per event: valid, or invalid with the rule that fired.
+2. Count events per key on several dimensions (user, IP, device, ad) over windows from one second to 24 hours.
+3. Use short-window counts inside the call, so a burst is caught as it happens.
+4. Use long-window counts, up to 24 hours, to flag keys for later calls and to correct earlier verdicts before billing.
+5. Evaluate rules written in a small expression language, and load a new rule set without a restart.
+6. Answer a pre-bid check: is this user, IP or device currently flagged?
 
 ### Non-functional requirements
 
 | Quality | Target | Why it matters |
 | --- | --- | --- |
-| Throughput | 600K events per second at peak (target), run at no more than 50% CPU | The other half is for attack surges and for catching up after an outage |
-| Label latency | p99 under 5 seconds from event to label (target) | Billing and pacing read labels in near real time |
-| Pre-bid check | p99 under 10 ms inside the ad request (target) | It spends from the ad server's own deadline |
-| Durability | No event leaves the filter unlabelled; at-least-once | A missing label is a billing gap |
+| Throughput | 600K events per second at peak, run at no more than 50% CPU | The other half is for attack surges |
+| Filter call latency | p99 under 20 ms for a batch (target) | The caller is holding events or an ad request |
+| Pre-bid check | p99 under 10 ms (target) | It spends from the ad server's own deadline |
+| Availability | The filter never blocks the caller; when a dependency is slow it answers with what it has | Ads and logging must keep flowing |
 | Rule changes | Live in under a minute, atomically | Attacks change faster than deploys |
 
 ### Out of scope
@@ -69,28 +69,45 @@ Machine-learned fraud models, account-level spam enforcement, refunds to adverti
 
 ```mermaid
 flowchart LR
-  E["Ad events<br/>Kafka, spread evenly"] --> F["Filter workers<br/>rules, labels"]
-  F --> L["Labelled events<br/>Kafka"]
-  F --> I["Count increments<br/>Kafka, keyed by dimension and key"]
-  I --> C["Counter workers<br/>Kafka Streams, windowed state"]
-  C --> G["Flags<br/>compacted Kafka topic"]
+  EC["Event collectors"] -- "filterEvents, batch" --> F["Filter service<br/>Finatra ThriftMux"]
+  AS["Ad server"] -- "checkRequest" --> F
+  F -- "short-window counts<br/>sync, by key" --> C["Counting service<br/>Finatra ThriftMux, in memory"]
+  F -- "verdicts" --> EC
+  EC --> L["Labelled events<br/>Kafka"]
+  F -- "long-window increments<br/>async" --> I["Increments<br/>Kafka"]
+  I --> LW["Long-window counter<br/>Kafka Streams, 24 h"]
+  LW --> G["Flags<br/>compacted Kafka topic"]
+  LW --> X["Corrections<br/>Kafka"]
   G --> F
-  G --> P["Pre-bid check<br/>Finatra Thrift"]
-  AS["Ad server"] --> P
   R["Rules API<br/>Finatra HTTP"] --> F
 ```
 
 **Draft**
 
-Proposal. The one idea to say out loud: **every piece of mutable state has exactly one thread that writes it.** That is what lets this run at 600K events per second without a lock on the hot path, and without any pod having to agree with any other pod about a count.
+Proposal. Two ideas to say out loud:
 
-- **Filter workers** consume the event stream, apply the stateless rules (bad IP ranges, malformed events, known bot user agents), look up flags in memory, and emit the labelled event. They also emit one count increment per dimension.
-- **Counter workers** each own a slice of keys and keep the sliding windows for them. Splitting them from the filter is what lets one event count on four dimensions without four network calls.
-- **Flags** go out on a compacted topic that every filter and pre-bid pod holds in memory.
-- **Pre-bid check** is a small Finatra Thrift service that answers from that in-memory flag set. It does no counting of its own.
-- **Rules API** is a Finatra HTTP service that validates, versions and publishes rule sets.
+1. **The decision never waits on Kafka.** Everything the verdict needs is in the filter's memory or one synchronous call away. Kafka carries only work that tolerates seconds of lag.
+2. **Every piece of mutable state has exactly one thread that writes it.** That is what lets this run at 600K events per second without locks, and without pods agreeing with each other about a count.
 
-There is no cache tier and no separate key-value store. Section 10 says why, and what would bring them back.
+The parts:
+
+- **Filter service.** A Finatra ThriftMux service. It evaluates stateless rules and flag lookups in memory, asks the counting service for short-window counts, and returns verdicts. It also answers the pre-bid check, which is the same flag lookup without the counting.
+- **Counting service.** A Finatra ThriftMux service holding short-window counts (up to 10 minutes) in memory. The filter routes each key to the one instance that owns it. Losing an instance loses at most 10 minutes of counts for its keys, which is why it needs no storage.
+- **Long-window counter.** A Kafka Streams application holding windows from 10 minutes to 24 hours in durable state. It flags keys for future calls and emits corrections for events already passed.
+- **Flags.** A compacted Kafka topic that every filter pod holds in memory.
+- **Rules API.** A Finatra HTTP service that validates, versions and publishes rule sets.
+
+The collectors already store every event in Kafka. They store it with its verdict, so the filter adds no write to the call path and no event can be lost between verdict and storage.
+
+### Where Kafka lag can hurt, and where it cannot
+
+| Rule window | Where it is counted | What Kafka lag does |
+| --- | --- | --- |
+| Seconds to 10 minutes | Counting service, inside the call | Nothing. Kafka is not involved |
+| 10 minutes to 24 hours | Long-window counter, from Kafka | Delays a flag by the lag. A few seconds against a one-hour or 24-hour threshold changes almost nothing |
+| Any, after the fact | Corrections to billing | Must land before billing closes. Lag is measured against that deadline, not against the call |
+
+A burst, the thing that needs a real-time answer, is always a short window. A 24-hour threshold is a slow-moving pattern by definition, so it can ride the queue.
 
 ## 4. Data model and stores
 
@@ -104,24 +121,30 @@ Proposal.
 
 | Record | Key fields | Where it lives | Why |
 | --- | --- | --- | --- |
-| Ad event | event id, server time, user, IP, device, ad, type | Kafka, kept a few days | Replay after a bad rule or a crash |
-| Labelled event | event id, label, rule id, rule set version | Kafka | Billing reads it; the version makes a label explainable later |
-| Count increment | dimension, key, time bucket, delta | Kafka, keyed by `(dimension, key)` | Routes every count for a key to the one thread that owns it |
-| Window counts | dimension, key, per-second and per-minute buckets | Counter worker state store, with a changelog topic | Survives a pod move without replaying a whole window |
-| Flag | dimension, key, rule id, expires at | Compacted Kafka topic, and in memory in every reader | Every reader holds the whole set; a new pod rebuilds it from the topic |
+| Labelled event | event id, server time, user, IP, device, ad, verdict, rule id, rule set version | Kafka, written by the collector | Billing reads it; the version makes a verdict explainable |
+| Short-window counts | dimension, key, 60 one-second and 10 one-minute buckets | Counting service memory only | Refills within 10 minutes if lost |
+| Long-window increment | dimension, key, minute bucket, delta | Kafka, keyed by `(dimension, key)` | Routes every count for a key to one owner |
+| Long-window counts | dimension, key, 60 one-minute and 24 one-hour buckets | Kafka Streams state store (RocksDB), with changelog and standby | 24 hours of state cannot be rebuilt by replay in any useful time |
+| Flag | dimension, key, rule id, expires at | Compacted Kafka topic, and in memory in every filter pod | Every reader holds the whole set |
+| Correction | event id range or key and window, new verdict | Kafka | Billing applies it before it closes |
 | Rule set | version, rule text, compiled form | Rules API store, published on a compacted topic | One version is live everywhere at a time |
 
-### How big the window state gets
+### How big the count state gets
 
-A key keeps 60 one-second buckets for short rules and 60 one-minute buckets for rules up to an hour. That is 120 ints, about 600 bytes per key once the JVM's object and map overhead is counted. One-second buckets for a full hour would be 3,600 ints per key, thirty times more, for precision no hourly rule needs.
+Each tier keeps only the precision its rules need. One-second buckets for 24 hours would be 86,400 per key; the long-window tier keeps 84.
 
-Most keys are the long tail: a user or device seen once or twice in an hour. A key starts as a small record holding its last few timestamps, and only becomes a full bucket ring once it passes a few events. Keys with nothing in the longest window are dropped.
+Most keys are the long tail, a user or device seen once or twice. A key starts as a small record of its last few timestamps and becomes a full bucket ring only once it passes a few events. Keys with nothing in their tier's longest window are dropped.
 
-Memory is then:
+> state = active keys in the tier's longest window × (small share × 64 bytes + full share × bytes per full key)
 
-> active keys in the longest window × (share of small keys × 64 bytes + share of full keys × 600 bytes) × 2 for a standby copy
+Worked example, with assumed key counts to replace by measurement:
 
-Assumption for the worked example: 100 million active keys across the four dimensions in an hour, 80% of them small. That is about 17 GB of live state, 34 GB with standbys, or under 3 GB per pod across 12 counter pods. Replace the key count with a measured one before sizing anything.
+| Tier | Active keys (assumption) | Full share | Bytes per full key | State |
+| --- | --- | --- | --- | --- |
+| Short window, 10 minutes, user and IP | 20 million | 20% | about 350 | about 2.4 GB in all |
+| Long window, 24 hours, four dimensions | 500 million | 10% | about 450 | about 51 GB, 102 GB with standbys |
+
+The short tier fits in memory on a handful of pods. The long tier is why it uses a disk-backed store: 102 GB is about 10 GB of local disk per pod across 10 pods, with the hot keys in RocksDB's block cache.
 
 ## 5. The core flow, from start to finish
 
@@ -131,46 +154,50 @@ Assumption for the worked example: 100 million active keys across the four dimen
 
 ```mermaid
 sequenceDiagram
-  participant S as Kafka
-  participant F as Filter worker
-  participant C as Counter worker
-  participant G as Flags topic
-  S->>F: Batch of events (one partition)
-  F->>F: Stateless rules, flag lookup in memory
-  F->>S: Labelled events
-  F->>S: Count increments, combined per key
-  F->>S: Commit offsets after both writes succeed
-  S->>C: Increments for keys this worker owns
-  C->>C: Add to window by event time, check thresholds
-  C->>G: Flag key until expiry
-  G-->>F: Flag arrives in memory
+  participant EC as Event collector
+  participant F as Filter service
+  participant C as Counting service
+  participant K as Kafka
+  EC->>F: filterEvents(batch of 100)
+  F->>F: Stateless rules and flag lookups (evaluation pool)
+  F->>C: Increment and read short windows, one call per owning instance
+  C-->>F: Counts
+  F->>F: Count rules (evaluation pool)
+  F-->>EC: Verdicts
+  EC->>K: Events with verdicts
+  F--)K: Long-window increments, combined, async
+  K->>K: Long-window counter updates, flags, corrections
 ```
 
 **Draft**
 
-Proposal. A filter worker pulls a batch from one partition, labels it, writes the labels and the combined increments, and only then commits the offsets.
+Proposal. A collector sends a batch of about 100 events (assumption). The filter:
 
-The order matters. Committing after the writes gives at-least-once: a crash between write and commit replays the batch, so some events get labelled twice and some increments get counted twice. Labels are keyed by event id, so a duplicate label is harmless downstream. A double-counted increment can push a key over a threshold slightly early. I accept that, because thresholds are heuristics with margin, and exactly-once counting would cost a transactional write on every batch at 600K events per second. If the owner's rules need exact counts, this is the decision to revisit.
+1. Decodes the batch on a Netty thread and hands it to the evaluation pool.
+2. Runs the stateless rules and the flag lookups. Most invalid events stop here, and flagged keys skip counting.
+3. Groups the remaining increments by owning counting instance and sends one call to each, with a 5 ms timeout (target).
+4. Runs the count rules on the answers and returns the verdicts.
+5. Adds the long-window increments to a per-thread combiner, which a background thread flushes to Kafka once a second.
 
-A flag reaches the filter a second or two after the breach. Events in that gap are labelled valid. That lag is the price of keeping counting off the filter's hot path, and the stateless rules still catch the cheap cases at once.
+When the counting service is slow or down, step 3 times out and the filter answers from steps 2 and 4 without the count rules, marking those verdicts as partial. The caller is never blocked past its budget. The long-window tier still sees every event, so a burst missed in the call is caught by corrections.
 
-On a slow downstream, Kafka is pull-based, so a worker that cannot write simply stops pulling. Backpressure is free as long as nothing in the worker buffers without a bound.
+When a whole batch fails (a decode error, a rule that throws), the filter returns "unevaluated" for the affected events rather than an error. The collector stores them as such, and a replay job evaluates them later.
 
 ### What goes wrong in production
 
-The happy path is the easy part. These are the failures that decide the design.
-
 | Problem | What you see | What the design does |
 | --- | --- | --- |
-| Catch-up false positives | After a 5 minute lag, the backlog drains in seconds; if windows used processing time, every key on that partition would look like an attack | Count by the event's server-side timestamp, never arrival time or the client's clock. The client clock is attacker-controlled. Increments older than the longest window are dropped |
-| Rebalance storms on deploy | A rolling restart moves partitions on every bounce; counter state moves with them and flags stall | Static membership (`group.instance.id`) so a restarting pod keeps its partitions; the cooperative sticky assignor so a rebalance moves only what must move |
-| Slow state rebuild | A counter pod dies and its replacement replays a whole window of increments before it can flag anything | State stores with changelogs, plus one standby replica per task, so failover lands on a warm copy |
-| Stuck batch | A batch takes longer than `max.poll.interval.ms` (5 minutes by default); the consumer is declared failed and its partitions move | Bound the time per event; an event that throws or overruns gets a label of "unevaluated" and goes to a dead-letter topic |
-| Poison event crash loop | One malformed event kills the worker; the partition moves; it kills the next pod too | The same dead-letter path. A worker never dies on one event |
-| GC and CPU throttling | Lag climbs on some pods with average CPU well under the limit | Section 11: allocation per event, threads near core count, and the JVM told its real CPU count |
-| Flag flapping | A flag expires, the bot resumes, gets flagged again, and repeats | Each repeat flag on the same key doubles its expiry, up to a cap |
-| Bad rule rollout | A new rule labels a large share of real traffic invalid | Shadow mode first: the new version labels a copy of live traffic and the diff is reviewed before activation. A bad version is fixed by activating the previous one and relabelling by replay |
-| Replay double-counts | Relabelling a day after a rule fix feeds a day of increments back into live windows | Replays write labels to a relabel output and emit no increments |
+| Kafka producer blocks a Netty thread | Filter p99 jumps whenever the Kafka cluster is slow, though Kafka is "async" | `send()` blocks for up to `max.block.ms` (a minute by default) when its buffer is full or metadata is missing. Only the background flusher calls it, with `max.block.ms` near zero; a full buffer drops long-window increments and counts the drop, never stalls the call |
+| Counting instance restarts | Short-window counts for its keys reset; a burst on those keys passes for a few minutes | Accepted by design: short windows refill within 10 minutes, and the long-window tier catches what passes |
+| Slow counting instance | Every filter call touching its keys waits | 5 ms timeout, partial verdicts, and ejection of a failing instance from the hash ring |
+| Retry storms from collectors | A slow filter gets retried and gets slower | Finagle retry budgets on the collector side; the filter rejects early with a concurrency limit, and a rejection is a nack the client can retry elsewhere |
+| JIT cold start | A new pod's first minute runs interpreted code and blows the p99 | Warm the pod with recorded traffic before readiness passes |
+| GC pauses | p99 spikes in step with collections | Low-pause collector, and allocation per event measured and kept down (section 11) |
+| CPU throttling | p99 spikes with average CPU well under the limit | Exclusive cores and threads sized to them (section 11) |
+| Catch-up false positives | After a lag, the long-window counter drains a backlog in seconds; counted by arrival time, every key would look like an attack | Count by the event's server-side timestamp, never arrival time or the client's clock, which an attacker controls |
+| Rebalance storms on deploy | Each rolling restart moves long-window partitions and stalls flags | Static membership (`group.instance.id`) and the cooperative sticky assignor; standbys so a move lands on a warm copy |
+| Flag flapping | A flag expires, the bot resumes, gets flagged again, repeats | Each repeat flag on the same key doubles its expiry, up to a cap |
+| Bad rule rollout | A new rule rejects a large share of real traffic | Shadow mode first: the new version evaluates a copy of live traffic and the diff is reviewed before activation. Rollback is one call |
 
 ## 6. The algorithms, step by step
 
@@ -181,61 +208,69 @@ The happy path is the easy part. These are the failures that decide the design.
 
 **Draft**
 
-Proposal. Four hard problems: threading on the JVM, keeping counts thread-safe, counting across all pods, and hot keys.
+Proposal. Four hard problems: threading in a Finagle service on the hot path, thread-safe counts, counting across all pods, and hot keys.
 
-### Threading: decide who owns every thread
+### Threading: Finagle's I/O threads are not your threads
 
-Finagle runs one fixed pool of Netty I/O threads shared by every client and server in the process, and it runs your code on them: `Service.apply` and every Future callback. Block one of those threads on JDBC, a file or a long computation and every connection pinned to it stalls, because a connection never moves to another I/O thread. Finatra is built on Finagle, so the same rule holds for a Finatra controller.
+Finagle runs one fixed pool of Netty I/O threads shared by every client and server in the process, and by default it runs your code on them: `Service.apply` and every Future callback. A connection is pinned to one I/O thread for life. Finatra is built on Finagle, so the same holds for a Finatra controller.
 
-So every kind of work gets its own pool, sized for what it does:
+With the filter on the request path, that matters on every call. Evaluating 100 events at an assumed 50 µs each is 5 ms of CPU. Done on an I/O thread, it stalls every other connection pinned to that thread for 5 ms. So:
 
-| Work | Runs on | Size |
+| Work | Runs on | Size, for an 8 vCPU filter pod |
 | --- | --- | --- |
-| Network reads and writes | Finagle Netty workers | Set explicitly with `com.twitter.finagle.netty4.numWorkers` |
-| Rule evaluation and counting (CPU) | One thread per owned partition, each with its own Kafka consumer | Fewer than the cores the pod is given |
-| Blocking calls (rule store reads, files) | A bounded `FuturePool` | Little's law: calls per second times seconds each call blocks |
-| Timers | Finagle's timer | Keep timer work tiny; it is shared |
+| Decode, encode, socket reads and writes | Finagle Netty workers | 2, set with `com.twitter.finagle.netty4.numWorkers` |
+| Rule evaluation | A fixed evaluation pool with a bounded queue | 6 |
+| Long-window flush to Kafka | One background thread | 1 |
+| Flags topic consumer | One thread | 1 |
+| Timers | Finagle's timer | Shared; keep timer work tiny |
 
-Set the Netty worker count explicitly. The Finagle docs give two different defaults on two pages, and in a container the number of CPUs the JVM sees decides it either way. Finagle also has an experimental offload filter, `com.twitter.finagle.offload.numWorkers`, which moves application work off the I/O threads. The docs still say blocking work belongs in a `FuturePool`.
+The trap is step 4 of the flow. The counting call's response arrives on a Finagle client I/O thread, and a callback chained onto it runs there too. If the count rules run in that callback, the evaluation has quietly moved back onto an I/O thread. Each stage must hop back to the evaluation pool explicitly, with `FuturePool` on the evaluation executor, or the whole process can use Finagle's experimental offload (`com.twitter.finagle.offload.numWorkers`), which runs application code and callbacks off the I/O threads.
 
-The pre-bid service is the exception that proves the rule. Its work is one in-memory hash lookup, a few microseconds. Running that on the Netty thread is cheaper than handing it to another pool, so it stays there, with no offload.
+I'd use the explicit pool on the filter. It makes every hop visible in code review, and the bounded queue gives a clean overload signal: when it is full, the filter rejects at once instead of queueing past the caller's deadline.
+
+The pre-bid check is the exception. Its work is one hash lookup, a few microseconds, so it runs on the Netty thread with no hop at all.
+
+Virtual threads don't change this picture. They make blocking code cheap to run concurrently. This service is asynchronous already, and its expensive part is CPU, which no kind of thread makes cheaper.
 
 ### Keeping counts thread-safe
 
-The rule is one writer per piece of state. Readers on other threads go through safe publication, never through a lock on the hot path.
+The rule is one writer per piece of state. Readers on other threads go through safe publication, never a lock on the hot path.
 
-- **Window counts.** Each Kafka Streams task owns one partition of the increments topic, and one stream thread runs a task at a time. The buckets are plain `int` arrays with no `volatile`, no atomics, no locks, because nothing else writes them. Debug reads go through Kafka Streams' interactive queries, not by touching the arrays from a Finagle thread.
-- **Kafka consumers.** A `KafkaConsumer` is not thread-safe, so each processing thread owns its own. Sharing one across threads is the classic way to get corrupt offsets.
-- **Flag set.** One writer (the thread consuming the flags topic) and many readers (filter threads, and Finagle threads in pre-bid). A `ConcurrentHashMap` keyed by a 64-bit hash of `(dimension, key)` gives lock-free reads. Expiry is checked on read and swept by the writer thread, so readers never mutate it.
-- **Rule set.** An immutable compiled rule set behind one `volatile` reference. A reload builds the new set off to the side and swaps the reference. Workers read it once per batch, so a batch never sees two versions.
-- **Per-batch combining.** A map local to the worker thread, created and discarded per batch. Never shared.
-- **Metrics.** `LongAdder`, not `AtomicLong`. Dozens of threads incrementing one atomic counter bounce a single cache line between cores, and at this rate that alone shows up in the profile.
+- **Short-window counts in the counting service.** Calls arrive on several Netty threads at once, so the instance splits its keys into shards, one per core, and gives each shard one thread and a queue. A Netty thread puts the request's increments on the owning shard's queue and returns a Future; the shard thread applies them to plain `int` arrays and completes the Future. No locks, no atomics, and a hot key only ever touches one thread.
+- **Long-window counts.** Each Kafka Streams task owns one partition and one stream thread runs it, so the state store has one writer.
+- **Kafka clients.** A `KafkaConsumer` is not thread-safe, so each consuming thread owns its own. A `KafkaProducer` is thread-safe and one shared instance is usually faster than several.
+- **Flag set.** One writer (the flags consumer) and many readers (evaluation threads, pre-bid on Netty threads). A `ConcurrentHashMap` keyed by a 64-bit hash of `(dimension, key)` gives lock-free reads. Expiry is checked on read and swept by the writer.
+- **Rule set.** An immutable compiled rule set behind one `volatile` reference, swapped whole. A batch reads it once, so it never sees two versions.
+- **Long-window combiner.** One per evaluation thread, handed to the flush thread by swapping in an empty one. Never written by two threads.
+- **Metrics.** `LongAdder`, not `AtomicLong`. Dozens of threads incrementing one atomic counter bounce a single cache line between cores.
 
-The alternative is shared counters in a `ConcurrentHashMap` with `compute` or `LongAdder` per key, written by any thread. It works, and it puts every hot key behind contention on one map bin or one cache line. Single-writer ownership removes the question instead of tuning it.
+The alternative, a shared `ConcurrentHashMap` with `compute` per key written by any Netty thread, works until an attack, and then every request for the hot key contends on one map bin. Sharding by thread removes the contention instead of tuning it.
 
 ### Counting across all pods: route, don't sync
 
-No count is ever synchronised between pods. Each key has exactly one owner, so its global count already lives in one place.
+No count is ever synchronised between pods. Each key has exactly one owner, so its global count lives in one place.
 
-The filter emits increments keyed by `(dimension, key)`. Kafka sends every increment for a key to the same partition, and one counter task owns that partition. The filter's pods never need to know who owns what, and the counters never talk to each other.
+- **Short windows.** The filter uses Finagle's partition-aware ThriftMux client with consistent hashing, so each key always goes to the same counting instance, and a batch becomes one call per instance it touches. The partitioning APIs are marked experimental in the Finagle docs, so pin the Finagle version and test resharding. Finagle's default balancer, power of two choices, is not key-aware and would scatter one key's counts across instances.
+- **Long windows.** Increments are keyed by `(dimension, key)`, so Kafka sends them all to one partition, owned by one stream task.
 
-Two alternatives, and why I'd pass on them:
-
-- **A shared counter store**, an `INCR` per event in a distributed cache. That is four dimensions times 600K, 2.4 million writes per second before combining, a network hop on the hot path, and every hot key landing on one shard of the cache. It is the same ownership problem, moved into a system you can't tune.
-- **A synchronous counting service** that the filter calls over Finagle Thrift with batched increments. It works, and it is a reasonable reading of "a counting service". The client must route by key to the owning instance, which Finagle's default power-of-two-choices balancer does not do. It also gives up the queue's buffering: when a counter instance is slow, the filter waits. I'd take it only if flags had to land in milliseconds rather than seconds.
+The alternative I'd pass on is a shared counter store, an `INCR` per event in a distributed cache. That is up to 2.4 million writes a second, a network hop for each, and every hot key landing on one shard of the cache. It is the same ownership problem moved into a system you can't tune.
 
 ### Hot keys
 
-A hot key pins one partition, and adding pods does nothing for a single partition. Worse, every other key that hashes there gets late flags too, because the partition is processed in order.
+A hot key lands on one counting shard and one long-window partition, and adding pods does nothing for either.
 
 The defences, cheapest first:
 
-1. **Spread the input evenly.** The filter stage has no per-key state, so the events topic is partitioned by event id, not by user. No user, however busy, can make one filter thread hot.
-2. **Combine before sending.** Each filter thread sends at most one increment per key per batch. With 90 filter threads and 10 batches a second, a key receives at most 900 increments a second, whether it saw 1,000 events or 100,000. This bounds hot-key load by the number of filter threads, not by traffic.
-3. **Stop counting flagged keys.** Once a key is flagged, its events are labelled by the flag and it stops sending increments until the flag expires. The hottest keys are nearly always the attackers, so this removes most of the hot-key load on its own.
-4. **Salt what is left.** When per-partition lag alarms on one partition and a single key dominates it, split that key into a few salted sub-keys and sum them at read time. The ad dimension is the usual case: a large campaign is legitimately hot.
+1. **Skip flagged keys.** A flagged key's events are judged by the flag and send no increments until it expires. The hottest keys are nearly always the attackers, so this removes most hot-key load on its own.
+2. **Combine before sending.** A filter call sends at most one increment per key per batch to the counting service, and each evaluation thread flushes at most one long-window increment per key per second. With 96 evaluation threads, a key gets at most 96 long-window increments a second, whether it saw a thousand events or a million.
+3. **Spread the hash ring.** Consistent hashing with many virtual nodes per instance (Finagle's default is 160) keeps a few hot keys from landing on one pod.
+4. **Salt what is left.** When one key still dominates a shard, split it into a few salted sub-keys and sum them on read. The ad dimension is the usual case: a large campaign is legitimately hot.
 
-A big botnet has the opposite shape: millions of keys, each lukewarm. That doesn't make a hot partition. It makes the flag set grow, in every filter and pre-bid pod at once, a correlated memory failure. Cap the flag set per pod and keep only the highest-scoring keys when it fills, and alert well before the cap.
+A big botnet has the opposite shape: millions of lukewarm keys. It does not make a hot shard. It makes the flag set grow in every filter pod at once, a correlated memory failure. Cap the flag set per pod, keep the highest-scoring keys when full, and alert well before the cap.
+
+### Corrections from long windows
+
+When a key crosses a 24-hour threshold, its earlier events in that window already got "valid" verdicts. The long-window counter emits a correction naming the key and window, and billing reclassifies those events before it closes. The real-time verdict is the fast first answer; the correction is the complete one.
 
 ## 7. Read and query paths
 
@@ -249,15 +284,13 @@ Proposal.
 
 ### Pre-bid check
 
-The ad server asks whether a user, IP or device is flagged. The pre-bid service answers from its in-memory copy of the flags topic, so a check is a hash lookup and the answer is at most a couple of seconds stale.
+The ad server asks whether a user, IP or device is flagged. The filter answers from its in-memory flag set, so a check is a hash lookup and the answer is at most a few seconds stale. On a missed deadline, the ad server serves the ad anyway: blocking real users costs revenue on every request, and the event will still be filtered and corrected for billing.
 
-If the check misses its deadline, the ad server serves the ad anyway. Fail open is the right default here: blocking real users costs revenue on every request, and the post-hoc filter will still catch the event for billing.
-
-A new pre-bid pod reports ready only after it has caught up on the flags topic. A pod that answers from an empty flag set says "not flagged" to everything.
+A new filter pod reports ready only after it has caught up on the flags topic and warmed up. A pod that answers from an empty flag set says "not flagged" to everything.
 
 ### Analyst lookups
 
-An analyst asks why a key was flagged. The flag carries the rule id, and an interactive query on the owning counter task returns the key's current windows. Anything older comes from the labelled event stream.
+An analyst asks why a key was flagged. The flag carries the rule id. The counting service and the long-window counter both answer a debug read of a key's current windows; anything older comes from the labelled events.
 
 ## 8. Security, abuse and privacy
 
@@ -273,9 +306,9 @@ Proposal.
 | --- | --- | --- |
 | Attackers probe the thresholds | Rules and thresholds are never exposed; flags expire rather than being lifted on demand | A patient attacker staying just under every threshold |
 | Attackers forge timestamps | Windows use server-side time only | |
-| A bad rule labels everything invalid | Shadow mode before activation; one-step rollback; relabel by replay | Subtle rules that are only wrong for one segment |
-| IPs and device ids are personal data | Counts and flags expire within the longest window; nothing keyed by them is kept long term | Retention of the raw event stream follows the platform's policy |
-| Rules API misuse | Authenticated, audited writes; every rule set version is kept | |
+| A bad rule rejects real traffic | Shadow mode before activation; one-step rollback | Rules that are only wrong for one segment |
+| IPs and device ids are personal data | Counts and flags expire within 24 hours; nothing keyed by them is kept longer | Retention of raw events follows the platform's policy |
+| Rules API misuse | Authenticated, audited writes; every rule set version kept | |
 
 ## 9. The API
 
@@ -289,13 +322,12 @@ Proposal.
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
-| `checkRequest` (Thrift) | Ad server to pre-bid | user, IP, device | verdict and reason | Yes |
+| `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag | Yes; counts may double on a retry, within the margin of the thresholds |
+| `checkRequest` (Thrift) | Ad server to filter | user, IP, device | verdict and reason | Yes |
+| `incrementAndGet` (Thrift) | Filter to counting service | keys and deltas for one instance | current short-window counts | No; the filter does not retry it |
 | `PUT /rules/{version}` | Analyst to rules API | rule set text | compile errors or accepted version | Yes, by version |
 | `POST /rules/{version}/shadow` | Analyst to rules API | version | diff report against the live version | Yes |
 | `POST /rules/{version}/activate` | Analyst to rules API | version | active version | Yes |
-| `GET /counts/{dimension}/{key}` | Analyst to counter | key | current windows and flags | Yes |
-
-`checkRequest` is the only call on a live request path, so it is the only one that needs a deadline and admission control.
 
 ## 10. Technology choices
 
@@ -307,40 +339,34 @@ Proposal.
 
 Proposal.
 
-### Do we need a message queue? Yes
+### Do we need a message queue? Yes, behind the decision
 
-Kafka is the backbone, and it does four jobs nothing else here does. It absorbs surges: an attack can double traffic, and the queue turns that into lag instead of dropped events. It allows replay, which is how a bad rule gets fixed after the fact. It repartitions by key, which is how every count reaches its one owner without any pod talking to another. And it is pull-based, which gives backpressure for free.
-
-Without it, ad servers would push events to the filter over RPC, and a slow filter would push back on ad serving. That is the wrong way round.
+Kafka stays off the call path and does four jobs there: it stores the labelled events, carries long-window increments to their one owner, delivers flags and rule sets to every pod, and lets the long-window tier fall behind and catch up without losing anything. Without it, the long-window counter would need its own durable intake, and corrections would need their own delivery.
 
 ### Do we need a cache? Only in process
 
-The flag set and the rule set are in-process replicas, not read-through caches. Every reader holds the whole set, fed by a compacted topic, so a lookup never misses and never leaves the process. That is the only way 2.4 million flag lookups a second stay cheap.
+The flag set, the rule set and reference data (data-centre IP ranges, known bot user agents) are in-process replicas, not read-through caches. Every pod holds the whole set, so a lookup never misses and never leaves the process. A distributed cache would add a network hop to millions of lookups a second.
 
-A distributed cache on the hot path would add a network hop to every one of those lookups. The trigger that changes this is the flag set outgrowing pod memory. Even then, the next step is a Bloom filter in process in front of a remote store: most keys are not flagged, the filter answers "definitely not" locally, and only the small flagged share goes remote.
+The trigger that changes this is the flag set outgrowing pod memory. Even then, the next step is a Bloom filter in process in front of a remote store: most keys are not flagged, the filter answers "definitely not" locally, and only the small flagged share goes remote.
 
-Reference data such as data-centre IP ranges and known bot user agents also lives in process, refreshed on a timer, with IP ranges in a sorted structure for prefix matching.
+### Do we need a key-value store? Not a separate one
 
-### Do we need a key-value store? Not yet
-
-A compacted Kafka topic keeps at least the last value for every key, and Kafka documents it for exactly this use: restoring state after a crash. So the flags topic is already the store a new pod rebuilds from, and counter state is covered by Kafka Streams' changelogs and standby replicas. A separate key-value store would be one more system to run, holding a copy of data that already has a home.
-
-It comes back when someone needs point lookups of history the topics no longer hold: an analyst asking about a key from last month, for example. That store sits off the hot path.
+A compacted Kafka topic keeps at least the last value for every key, and Kafka documents it for restoring state after a crash, so the flags topic is already what a new pod rebuilds from. The 24-hour counts do need a disk-backed store, and Kafka Streams provides one per task: RocksDB, with a changelog topic and a standby. A separate key-value service would be one more system holding data that already has a home. It comes back if analysts need history the topics no longer hold, off the hot path.
 
 ### The rest
 
 | Need | Choice | Alternative | Why |
 | --- | --- | --- | --- |
-| RPC servers and clients | Finagle | gRPC on Netty directly | Per-client timeouts, retry budgets, backup requests and load balancing come built in |
-| Service framework | Finatra (HTTP and Thrift) | Plain TwitterServer | Routing, validation and dependency injection on top of Finagle, with Finagle's threading model unchanged |
-| Windowed counting | Kafka Streams with state stores | Hand-written consumers with snapshots | Changelogs, standbys and partition ownership come with it |
+| RPC servers and clients | Finagle, ThriftMux | gRPC on Netty | Timeouts, retry budgets, nacks, partition-aware routing and many requests over one connection come built in |
+| Service framework | Finatra | Plain TwitterServer | Routing, validation and dependency injection on top of Finagle, with Finagle's threading model unchanged |
+| Long-window counting | Kafka Streams with RocksDB stores | Hand-written consumers with snapshots | Changelogs, standbys and partition ownership come with it |
 
-Finagle defaults that matter here, all from its docs:
+Finagle defaults that matter here, from its docs:
 
-- A client's request timeout is unbounded by default. Set `withTimeoutTotal` on every client.
-- Retries draw from a budget of about 20% of requests plus 10 retries per second, which stops a slow dependency from turning into a retry storm. Keep it.
-- Clients use power of two choices with least loaded by default. It routes around a slow pre-bid pod on its own, and it is not key-aware.
-- A server's concurrency limit is off by default. Turn it on for the pre-bid service so overload is rejected quickly, not queued past the ad server's deadline. A rejected request is a nack, which the client may retry on another instance within the budget.
+- A client's request timeout is unbounded by default. Set one on every client; the filter's call to the counting service gets 5 ms.
+- Retries draw from a budget of about 20% of requests plus 10 a second. Keep it on the collectors; turn retries off on the counting call, where a late answer is worth nothing.
+- A server's concurrency limit is off by default. Turn it on for the filter so overload is rejected at once with a nack.
+- The partition-aware client does not eject a failing instance by default. Turn ejection on, so a dead counting instance's keys move to its neighbours and start counting from zero.
 
 ## 11. Scale on demand
 
@@ -351,109 +377,109 @@ Finagle defaults that matter here, all from its docs:
 
 **Draft**
 
-Proposal. Start with one pod, find its ceiling by measurement, and only then multiply it.
+Proposal. Start with one pod, make the platform stop fighting it, find its ceiling by measurement, and only then multiply it.
 
-### Step 1: one pod that does not fight Linux
+### Step 1: the pod spec
 
-A Java thread is a Linux task, so the pod's limits on tasks decide how many threads the JVM can start, and they fail late: the error shows up as `OutOfMemoryError: unable to create native thread` under load, not at startup. Before tuning anything in Java, check:
+A default pod spec and a default JVM image are tuned for sharing a node politely, not for a latency-bound service at full load. The settings that matter:
 
-- **Task limits.** The container's pid limit (`pids.max` in its cgroup, set by the kubelet's pod pid limit) and the user's `nproc` limit. Every thread, in every pool, counts.
-- **File descriptors.** `ulimit -n` covers every socket. A pod with thousands of client connections needs it raised.
-- **Accept backlog.** `net.core.somaxconn` caps the queue of connections waiting to be accepted; the pre-bid service's listen backlog should not exceed it.
-- **Ephemeral ports.** Many outbound connections to few hosts can exhaust `ip_local_port_range`. Fewer, multiplexed connections fix this better than a wider range.
+- **Guaranteed QoS with whole CPUs.** Set requests equal to limits for CPU and memory, with an integer CPU count. With the kubelet's `static` CPU manager policy, such a container gets exclusive cores, so it is never throttled by the CFS quota or descheduled for a neighbour. The default policy is `none`, so this is a node-level change to ask for.
+- **Without exclusive cores, keep runnable threads at the core count.** Under a CPU limit, a pod with more busy threads than cores burns its quota early in each period and then sits throttled. That shows up as p99 spikes and timeouts with average CPU well under the limit.
+- **Process limits.** A Java thread is a Linux task. The pod's pid limit and the `nproc` limit cap how many the JVM can start, and the failure, `OutOfMemoryError: unable to create native thread`, comes under load, not at startup. About 40 threads per pod is nowhere near a sensible limit; a thread-per-request design would be.
+- **File descriptors.** Check `ulimit -n` inside the container. ThriftMux carries many requests over a few connections, which keeps this low.
+- **Sysctls.** `net.ipv4.ip_local_port_range` is a safe sysctl a pod can set. `net.core.somaxconn` is not: the cluster admin must allow it per node with the kubelet's `--allowed-unsafe-sysctls`. With multiplexed connections, neither usually needs changing.
+- **Readiness.** Ready only after the flags topic is caught up and the JIT is warm. Drain on shutdown with a grace period longer than the longest call.
+- **Spread.** Topology spread across zones, and a disruption budget so a node drain never takes out a large share of the filter at once.
 
-Then make the JVM see the box it is really in:
+### Step 2: the image and the JVM
 
-- **CPU count.** The JVM sizes its default pools from the CPUs it detects in the container, and Netty, Finagle and the garbage collector size theirs from that. Pin it with `-XX:ActiveProcessorCount` to the pod's CPU request, and set GC thread counts explicitly, so every pool size is a decision rather than an accident.
-- **CPU throttling.** With a CPU limit, a pod with more runnable threads than cores burns its quota early in each period and then sits throttled. That shows up as p99 spikes and lag, not as high average CPU. Keep runnable threads near the core count, which the partition-per-thread design already does.
-- **Allocation.** At this rate garbage collection is a function of bytes allocated per event. Reuse buffers, keep counts in primitive arrays, avoid boxing, and measure allocation per event before choosing a collector.
+The JVM is container-aware by default on Linux: it reads the pod's CPU and memory limits. What it does with them is the problem.
 
-### Step 2: threads in each pod
+- **Heap.** By default the maximum heap is 25% of the container's memory, a quarter of what you paid for. Set `-XX:MaxRAMPercentage` to about 60 to 70, leaving the rest for Netty's direct buffers, thread stacks, metaspace, the code cache and, on long-window pods, RocksDB.
+- **Fixed heap.** Set the initial heap equal to the maximum and add `-XX:+AlwaysPreTouch`, so the heap is faulted in at startup, not during the first traffic peak.
+- **CPU count.** Set `-XX:ActiveProcessorCount` to the pod's CPUs. It decides the size of GC and `ForkJoinPool` threads, and Netty and Finagle size their defaults from it. Then set every pool in the tables above explicitly anyway.
+- **Collector.** On the filter and counting service, a low-pause collector: Generational ZGC (`-XX:+UseZGC`, plus `-XX:+ZGenerational` on JDK 21). It trades some CPU and heap headroom for pauses short enough to disappear inside a 20 ms budget. On the long-window counter, which is judged on throughput, G1 is the simpler choice.
+- **Allocation.** At this rate GC cost is bytes allocated per event. Decode into reused buffers, keep counts in primitive arrays, avoid boxing in the flag and count maps, and measure allocation per event with a profiler before tuning the collector.
+- **Exit on OOM.** Let an out-of-memory error kill the process, so Kubernetes restarts a clean pod instead of leaving a half-alive one in the ring.
+- **Native transport.** Finagle uses Linux's native epoll transport by default when it is available. Use a glibc-based image and check the startup log that it loaded, rather than silently falling back to the JDK's.
+- **Always-on profiling.** Keep a low-overhead flight recording and GC logs running, so the first production spike is diagnosable without a redeploy.
 
-Thread count matters less than runnable threads per core. A filter pod with 8 vCPUs would run about 40 threads, and about 8 of them busy at peak:
+### Step 3: threads in each pod
 
-| Pool | Threads | Busy at peak |
-| --- | --- | --- |
-| Filter workers, one Kafka consumer each | 6 | Yes |
-| Kafka producers (shared, thread-safe), one sender thread each | 2 | Yes |
-| Flags topic consumer | 1 | Lightly |
-| Finagle Netty workers (admin, metrics, rule pushes) | 2 | No |
-| Finagle timer | 1 | No |
-| GC threads, set explicitly | 8 parallel, 2 concurrent | During collections |
-| JIT compiler and other JVM threads | about 15 | No |
+Thread count matters less than busy threads per core.
 
-Six workers, not eight, leaves room for the producers' compression and the collector. A pre-bid pod with 4 vCPUs runs 4 Netty workers that do the lookups themselves, one flags consumer, the timer and the JVM's own threads: about 25 in all.
+| Pod | Busy threads | Other threads | Total |
+| --- | --- | --- | --- |
+| Filter, 8 vCPU | 6 evaluation, 2 Netty | flush, flags consumer, Kafka producer sender, timer, GC, JIT | about 35 |
+| Counting service, 4 vCPU | 3 shard threads, 1 Netty | timer, GC, JIT | about 20 |
+| Long-window counter, 4 vCPU | 3 stream threads | RocksDB flush and compaction, Kafka clients, GC, JIT | about 30 |
 
-### Step 3: how many pods
+Six evaluation threads on eight cores, not eight, leaves room for the Netty threads, the Kafka sender and the collector.
 
-The number that decides everything is CPU time per event. Measure it on one pod with production-shaped traffic, then:
+### Step 4: how many pods
 
-> pods = events per second × CPU seconds per event ÷ target utilisation ÷ cores per pod
+The number that decides everything is CPU time per unit of work. Measure it on one pod with production-shaped traffic, then:
+
+> pods = load × CPU seconds per unit ÷ target utilisation ÷ cores per pod
 
 Worked example, with assumed costs to replace by measurement:
 
-| Tier | Load | CPU per unit (assumption) | Cores at 100% | At 50% target | Pods |
+| Tier | Load | CPU per unit (assumption) | Cores at 100% | At 50% | Pods |
 | --- | --- | --- | --- | --- | --- |
-| Filter | 600K events/s | 100 µs: decode, rules, encode, Kafka client | 60 | 120 | 15 × 8 vCPU, 8 GiB |
-| Counter | 1.2M increments/s (2.4M before combining) | 20 µs: decode, update, changelog write | 24 | 48 | 12 × 4 vCPU, 12 GiB |
-| Pre-bid | 200K checks/s (assumption) | 50 µs: Thrift and a lookup | 10 | 20 | 6 × 4 vCPU, 4 GiB, one more than CPU needs for zone spread |
+| Filter | 600K events/s, plus 200K checks/s | 100 µs per event, 20 µs per check | 64 | 128 | 16 × 8 vCPU, 8 GiB |
+| Counting service | 1.2M increments/s on two dimensions, in 24K calls/s | 2 µs per increment, 50 µs per call | 4 | 8 | 4 × 4 vCPU, 8 GiB, the minimum for spread |
+| Long-window counter | 1M increments/s after combining | 20 µs per increment | 20 | 40 | 10 × 4 vCPU, 8 GiB, 50 GB local SSD |
 
-That is 33 pods and about 190 vCPUs, plus the Kafka cluster, sized on its own. The 50% target is the headroom: half the CPU is for an attack that doubles traffic, or for draining a backlog at the same rate it built up.
+That is 30 pods and about 200 vCPUs, plus the Kafka cluster, sized on its own. If collectors sent single events instead of batches of about 100, the filter would serve 600K calls a second instead of 6K, and the per-call cost of Finagle and Thrift would add whole pods. Batching at the collector is the cheapest capacity in the design.
 
-Filter memory is mostly the flag set and Kafka buffers. At 10 million flagged keys in a primitive map at about 40 bytes each, the flag set is 400 MB, so a 5 GB heap in an 8 GiB pod leaves room for direct buffers, thread stacks and metaspace. Counter memory comes from the formula in section 4.
+### Step 5: partitions, the one thing sized up front
 
-### Step 4: partitions, the one thing sized up front
+Adding pods is cheap. Adding partitions to the long-window increments topic is not: it changes which partition owns a key, and 24 hours of state would have to move. That is the one place I'd over-provision on day one: 256 partitions, so stream tasks can spread far beyond the 30 threads the tier starts with.
 
-Adding pods is cheap. Adding partitions to the increments topic is not: it changes which partition owns a key, so counter state moves. That is the one place I'd over-provision on day one.
-
-- Events topic: at least as many partitions as filter threads at the largest expected scale. 15 pods × 6 workers is 90 threads; 192 partitions leaves room to double.
-- Increments topic: 256 partitions, so counter tasks can spread over many more threads than the 12 pods start with.
-
-### Step 5: multiply
+### Step 6: multiply
 
 | Trigger | Next step | What it costs |
 | --- | --- | --- |
-| Consumer lag grows at peak on every filter pod | Add filter pods, up to one thread per partition | More pods; nothing else changes |
-| Filter threads equal partitions and lag still grows | Add partitions to the events topic | A rebalance; no state moves, because the filter keeps none per key |
-| Lag on one increments partition, one key dominating | Salt that key | A sum at read time, more increments |
-| Counter memory near the pod limit | More counter pods, or a count-min sketch in front of the full rings | Counts become approximate for the long tail |
+| Filter evaluation queue rejecting at peak | Add filter pods | More pods; nothing else changes |
+| Counting call p99 near its 5 ms timeout | Add counting instances | Keys on the moved ring segments restart from zero, refilled within 10 minutes |
+| One counting shard saturated by a key | Salt that key | A sum on read |
+| Long-window lag growing at peak | Add stream pods, up to the partition count | Standbys rebuild on the new pods |
+| Long-window disk near its limit | Count-min sketch for the long tail, exact counts only past a few events | Approximate counts for low-volume keys |
 | Flag set near the per-pod cap | Bloom filter in process, flagged keys in a remote store | A network hop for the flagged share |
-| Pre-bid p99 near its deadline | Enable the concurrency limit, add replicas | More pods; rejected checks fail open |
 
 ## 12. Checking that it works
 
 Proposal.
 
-- **Load.** Replay a peak hour at 1x and 2x rate against a staging copy; label latency p99 and consumer lag are the pass criteria. Measure CPU and allocation per event on the way, and put the real numbers into section 11.
-- **Catch-up.** Stop the counters for five minutes during a replay, restart them, and check that no new flags appear that a run without the stop did not produce.
-- **Concurrency.** A test that asserts no counter or rule state is reachable from more than one thread, plus a stress test of a rule swap during full load.
-- **Correctness.** A fixed corpus of labelled events, including known attack shapes, must produce the same labels on every rule set version that claims not to change them.
-- **Failure drills.** Kill a counter pod during an attack replay and measure how long flags lag with and without a standby. Do a rolling restart at peak and check partitions do not move. Feed a poison event and check it lands in the dead-letter topic.
-- **Linux limits.** Start the pod with a low pid limit and confirm it fails at startup with a clear error, not under load.
+- **One pod.** Find its ceiling with production-shaped traffic: CPU and bytes allocated per event, p99 at 50% and 80% CPU, and throttled periods from the cgroup. Put the real numbers into section 11.
+- **Load.** Replay a peak hour at 1x and 2x against a staging copy. Filter p99 and the share of partial verdicts are the pass criteria.
+- **Kafka slowness.** Throttle the Kafka cluster during a load test. Filter p99 must not move; only dropped long-window increments should rise.
+- **Catch-up.** Stop the long-window counter for 10 minutes during a replay and restart it. No flags may appear that a run without the stop did not produce.
+- **Concurrency.** A test that asserts no count or rule state is reachable from more than one writer thread, and a rule swap under full load.
+- **Failure drills.** Kill a counting instance during an attack replay and measure what passes. Do a rolling restart of every tier at peak.
 
 ## 13. Limits of this design
 
-- Flags lag the breach by a second or two, so the first events of an attack are labelled valid.
-- Replays double-count a few increments; exact counts would need transactional writes.
-- Threshold rules catch volume, not a careful adversary spread thin across many keys. That is a modelling problem this design does not solve.
+- A burst on keys owned by a restarting counting instance passes for up to 10 minutes; the long-window tier and corrections catch it later.
+- Retried calls may double-count a few short-window increments.
+- Long-window flags arrive seconds late; their effect on earlier events comes through corrections, not verdicts.
+- Threshold rules catch volume, not a careful adversary spread thin across many keys.
 - Every per-event cost, key count and pod count above is an assumption until one pod is measured.
 
 ## Open questions
 
-- Did events reach the filter through a stream consumer, as drafted, or through a Finatra endpoint taking event batches over Thrift or HTTP? The answer decides whether Finagle's Netty threads sit on the 600K hot path.
-- Owner point 4: which Linux and JVM settings actually needed changing to "enable threads"? The draft lists the usual suspects (pid limits, `nproc`, file descriptors, CPU count) as proposals.
-- Did the filter call the counting service synchronously, or did counts flow asynchronously as drafted? Section 6 compares both.
-- Replace or confirm the targets in section 2, and the per-event costs, key counts and pre-bid rate in sections 4 and 11.
-- What was the longest rule window? The memory formula and the replay drop rule both depend on it.
-- Must counts be exact, or is a small overcount on replay acceptable?
-- Should the pre-bid check be in this post, or its own post?
+- Do collectors send batches, and of roughly what size? Section 11 shows why it matters.
+- Do collectors write events with verdicts to Kafka, as drafted, or does the filter write them?
+- Which dimensions need short-window counts inside the call? The draft assumes user and IP.
+- Is the 10-minute boundary between the two counting tiers right for the rules in use?
+- Replace or confirm the targets in section 2 and the assumed costs and key counts in sections 4 and 11.
 - Sections 1, 7 and 8 are thin for a 45 minute walk. Merge them into Requirements and Workflows, as in other system design posts?
 
 ## What to do on Monday
 
-1. Read your service's pid limit, `nproc`, `ulimit -n` and the CPU count the JVM reports, inside the container, and write them down next to every thread pool size you configure.
-2. Measure CPU time and bytes allocated per event on one pod. Every capacity number you will ever give follows from those two.
-3. Find any blocking call reachable from a Future callback or `Service.apply`, and move it to a bounded `FuturePool`. Then set a total timeout on every Finagle client that has none.
+1. Inside a running pod, read the CPU count, maximum heap and pid limit the JVM actually sees. If the heap is a quarter of the pod's memory, that is the first fix.
+2. Measure CPU time and bytes allocated per event on one pod. Every capacity number follows from those two.
+3. Find every place your Finagle service does real work in a Future callback or `Service.apply`, and move it to an explicit pool. Then put a timeout on every client that has none.
 
 ## Related
 
@@ -462,14 +488,18 @@ TODO: Link the matching doc or post.
 ## Sources
 
 - Finagle, Threading Model: https://twitter.github.io/finagle/guide/ThreadingModel.html
-- Finagle, Flags: https://twitter.github.io/finagle/guide/Flags.html
+- Finagle, Flags (`netty4.numWorkers`, `netty4.useNativeEpoll`, offload): https://twitter.github.io/finagle/guide/Flags.html
 - Finagle, Clients (timeouts, retry budgets, load balancers): https://twitter.github.io/finagle/guide/Clients.html
 - Finagle, Servers (concurrency limit, rejection): https://twitter.github.io/finagle/guide/Servers.html
-- Finagle, MethodBuilder (backup requests): https://twitter.github.io/finagle/guide/MethodBuilder.html
+- Finagle, ThriftMux Partition Aware Client: https://twitter.github.io/finagle/guide/PartitionAwareClient.html
 - Finatra user guide: https://twitter.github.io/finatra/user-guide/
-- Kafka, consumer configs (`group.instance.id`, `partition.assignment.strategy`, `max.poll.interval.ms`): https://kafka.apache.org/44/configuration/consumer-configs/
-- Kafka, topic configs (`cleanup.policy`, `message.timestamp.type`): https://kafka.apache.org/44/configuration/topic-configs/
-- Kafka, design (log compaction, static membership): https://kafka.apache.org/44/design/design/
-- Kafka Streams, architecture (state stores, changelogs, standby replicas): https://kafka.apache.org/44/streams/architecture/
-- Kafka Streams, configuration (`num.standby.replicas`): https://kafka.apache.org/44/streams/developer-guide/config-streams/
+- Kafka, producer configs (`max.block.ms`, `buffer.memory`): https://kafka.apache.org/44/configuration/producer-configs/
+- Kafka, consumer configs (`group.instance.id`, `partition.assignment.strategy`): https://kafka.apache.org/44/configuration/consumer-configs/
+- Kafka, KafkaConsumer and KafkaProducer thread safety: https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/consumer/KafkaConsumer.html and https://kafka.apache.org/44/javadoc/org/apache/kafka/clients/producer/KafkaProducer.html
+- Kafka, design (log compaction): https://kafka.apache.org/44/design/design/
+- Kafka Streams, architecture and state stores: https://kafka.apache.org/44/streams/architecture/ and https://kafka.apache.org/44/streams/developer-guide/processor-api/
+- Kubernetes, CPU management policies: https://kubernetes.io/docs/tasks/administer-cluster/cpu-management-policies/
+- Kubernetes, Pod quality of service classes: https://kubernetes.io/docs/concepts/workloads/pods/pod-qos/
+- Kubernetes, Using sysctls in a cluster: https://kubernetes.io/docs/tasks/administer-cluster/sysctl-cluster/
 - Kubernetes, Process ID limits and reservations: https://kubernetes.io/docs/concepts/policy/pid-limiting/
+- Java 21, the `java` command (`MaxRAMPercentage`, `ActiveProcessorCount`, `AlwaysPreTouch`, container support): https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
