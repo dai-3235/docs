@@ -32,7 +32,7 @@ Press Play to walk the arrows in order, or select a box to read what it does. Th
 | 1, A | The client asks for ads as the feed loads; the gateway sends the request to the ad server | This page, section 2 |
 | B | The ad server reads frequency caps and its data centre's committed spend from Redis, and adds to committed spend when it wins | [Targeting](../targeting/), [pacing](../pacing/) |
 | C | The ad server sends about 200 candidates to the ML Service for heavy ranking | [Ranking](../ranking/) |
-| 2, D, 3 | Impressions and clicks are judged by the online filter and written to Kafka with their verdicts | [Online filter](../../ad-event-filter/online-filter/) |
+| 2, D, 3 | Impressions and clicks are judged by the online filter and written to Kafka with their statuses | [Online filter](../../ad-event-filter/online-filter/) |
 | 4, 5 | Flink turns valid events into campaign spend in Redis, which the pacing controller reads | [Pacing](../pacing/) |
 | 6 | Flink feeds real-time features to the ML Service | [Ranking](../ranking/) |
 | 8, 9, 11 | Events land in S3; Spark finalises each day's spend into the PostgreSQL ledger | [Post filter](../../ad-event-filter/post-filter/) |
@@ -61,7 +61,7 @@ sequenceDiagram
   AS-->>FS: Winning ads with signed impression ids and prices
 ```
 
-After the response, the ads that render send impression and click events. Those go through the [online event filter](../../ad-event-filter/online-filter/), feed Flink's spend counter in Redis for [pacing](../pacing/), and land in S3, where the [post filter](../../ad-event-filter/post-filter/) finalises each day's spend. The final verdicts are also the labels the ranking models learn from, so invalid traffic is kept out of training as well as out of billing.
+After the response, the ads that render send impression and click events. Those go through the [online event filter](../../ad-event-filter/online-filter/), feed Flink's spend counter in Redis for [pacing](../pacing/), and land in S3, where the [post filter](../../ad-event-filter/post-filter/) finalises each day's spend. The final status is also the label the ranking models learn from, so invalid traffic is kept out of training as well as out of billing.
 
 ## 3. The funnel
 

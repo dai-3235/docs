@@ -96,7 +96,7 @@ Bloom filters are used only where a wrong "duplicate" is cheap:
 ### Batch: exact
 
 - **Within the day.** Drop duplicates by event id with a fixed tie-break: the earliest receive time, then the collector id. A rerun gives the same answer.
-- **Across days.** Anti-join late events against the final verdicts of their serve date. That table is partitioned by serve date, so the join reads one partition. A late copy of an event billed yesterday stops here.
+- **Across days.** Anti-join late events against the final status of their serve date. That table is partitioned by serve date, so the join reads one partition. A late copy of an event billed yesterday stops here.
 - **Retention.** Keep ids at least as long as the longest lateness you accept. Nothing older than the ids you keep can be deduplicated.
 
 ## 5. Late events
@@ -119,14 +119,14 @@ The design, layer by layer:
 | Acceptance bound | Each event type has a maximum lateness: impressions 1 hour, mobile app impressions 24 hours, clicks 1 hour after their impression (assumptions, to set with billing from the measured lateness). Beyond it an event is not billable, marked stale, and the stale rate per source is a signal |
 | Online | Count by serve time. The bucket ring drops anything older than its window, so a 2-hour-old event never inflates the current burst. A late impression counts toward a cap only if its serve time is inside the cap window |
 | Streaming | Flink windows on serve time, with a watermark and an allowed lateness (10 minutes, assumption). Anything later skips the streaming counts and is left to the batch. Time comes from the event, not from arrival, so catch-up makes no false bursts |
-| Batch | Input partitioned by receive hour, so a finished hour of input is never rewritten. Verdicts computed by serve date. Day D's final pass waits a margin (2 hours, assumption) and takes everything received by then with a serve time in D |
+| Batch | Input partitioned by receive hour, so a finished hour of input is never rewritten. Statuses computed by serve date. Day D's final pass waits a margin (2 hours, assumption) and takes everything received by then with a serve time in D |
 | After the final pass | Late events for day D go into a late ledger. The next pass judges them as adjustments to D. Before the month's invoice they simply change D's spend; after it, they become a credit on the next invoice, against the original month, as Google does with invalid activity credits. A closed invoice is never rewritten |
 
-### Final verdicts never change
+### Final status never changes
 
-Late events are judged against the final verdicts, never merged back into them. A late impression whose user and campaign were already at the cap at its serve time is over the cap. Otherwise it is billable and takes a free slot. It never displaces an impression that was already final.
+Late events are judged against the final status, never merged back into it. A late impression whose user and campaign were already at the cap at its serve time is over the cap. Otherwise it is billable and takes a free slot. It never displaces an impression that was already final.
 
-Without that rule, one late event could ripple through a day of cap decisions and reverse charges already billed. With it, every late event is one decision, and every final verdict is stable.
+Without that rule, one late event could ripple through a day of cap decisions and reverse charges already billed. With it, every late event is one decision, and every final status is stable.
 
 ## 6. What to watch
 

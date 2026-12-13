@@ -46,20 +46,20 @@ The pre-bid filter costs the ad server microseconds, plus one `checkCaps` call w
    - The gateway routes event beacons by user hash, so most batches touch one node.
    - `checkCaps` is read-only, so it can be hedged: after 2 ms (target) the same read goes to the shard's replica, which may be a few milliseconds behind. That cuts tails from a slow primary as well as from the network. Increments are never hedged, because they are not idempotent.
 3. **No pauses.** Generational ZGC in the filter pods, exclusive cores so no pod is throttled, and on Redis no persistence, so no fork or fsync ever stalls the main thread, plus short scripts with bounded work.
-4. **Fail fast, not late.** Hard timeouts, a partial verdict when counting is slow, and a bounded evaluation queue that rejects at once when full.
+4. **Fail fast, not late.** Hard timeouts, a partial result when counting is slow, and a bounded evaluation queue that rejects at once when full.
 5. **Measure honestly.** p99 and p99.9 at the caller, not only at the server, and measured from when each request was due, not when it was sent. A stalled load generator otherwise hides the tail.
 
 ## 3. SLAs: online and offline are different contracts
 
 | Service | Target (SLO) | When it misses |
 | --- | --- | --- |
-| Pre-bid and online filters | 99.99% available, p99 under 40 ms | Fail open with partial verdicts; ads keep flowing |
+| Pre-bid and online filters | 99.99% available, p99 under 40 ms | Fail open with partial results; ads keep flowing |
 | Feedback loop | 99% of flags and list changes enforced within 1 minute | The fast filters run on the last version: stale, not down |
 | Streaming post filter | Lag p99 under 2 minutes | Flags arrive late; billing is unaffected |
 | Batch, hourly provisional | Done within 30 minutes of the hour's end | Reports wait |
 | Batch, final daily | Each day's spend final by 06:00 the next day on 99.9% of days | Charges and reports run on provisional numbers longer; at month end it delays the invoice. Alert on its progress, not only its failure |
 | Advertiser reports (Query Service and OLAP) | Provisional rows from Flink within 5 minutes, final rows from Spark the next morning; p95 query under 2 s on pre-aggregated tables; 99.9% available | Reports go stale; nothing else is touched |
-| ML Service | Training data daily from final verdicts in S3, with their rule and list versions; real-time features from Flink within a minute | A model scores on stale features; the ad server falls back to the light ranker if the service misses its deadline |
+| ML Service | Training data daily from the final status in S3, with its rule and list versions; real-time features from Flink within a minute | A model scores on stale features; the ad server falls back to the light ranker if the service misses its deadline |
 
 The rule underneath: an online target never depends on an offline system. Reports and models read copies, OLAP and feature snapshots, never the billing ledger in PostgreSQL. Internal targets stay tighter than anything promised outside.
 
@@ -86,7 +86,7 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 | Signal | Why it is critical |
 | --- | --- |
 | Online p99 or error rate over budget, measured at the ad servers and collectors | The serving path is slowing |
-| Fail-open rate: `checkCaps` timeouts and partial verdicts, by Redis shard | Caps and bursts are not being enforced |
+| Fail-open rate: `checkCaps` timeouts and partial results, by Redis shard | Caps and bursts are not being enforced |
 | A sudden change in the invalid traffic rate, by rule, source or data centre | A drop usually means a filter broke; a spike, an attack or a bad list. Alert on change, not level |
 | Age of the list and flag versions in any pod | A feed has silently stopped |
 | Streaming lag beyond the feedback target | Attacks run longer than they should |
@@ -96,7 +96,7 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 ### Watch daily
 
 - Pre-bid catch rate and false block rate ([feedback and lists](../feedback-and-lists/)).
-- Disagreement between the fast filters and the final verdicts, by rule and list version.
+- Disagreement between the fast filters and the final status, by rule and list version.
 - Over-cap rate, billable impressions and revenue, by data centre.
 - Duplicate rate, lateness p99 and the share beyond the acceptance bound, by platform.
 
@@ -106,7 +106,7 @@ Evacuate one data centre on a schedule. Failover that is never practised does no
 - Redis: main-thread CPU per shard, slow log, memory against `maxmemory`, replication lag, failovers; flag set size against its cap in the filter pods.
 - Kafka: consumer lag and under-replicated partitions.
 
-Every verdict carries its rule and list versions, so any number on a dashboard can be traced to the rule behind it.
+Every event is stored with the rule and list versions behind its status, so any number on a dashboard can be traced to the rule behind it.
 
 ## Open questions
 

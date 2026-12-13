@@ -48,7 +48,7 @@ This page collects the interfaces of the ads system, grouped by who calls them. 
 - **Retries.** Safe, because nothing is charged at serve time. A retried request runs a new auction and gets new tokens; the tokens of the first answer simply never produce events. Committed spend from the first answer expires ([budget pacing](../pacing/)).
 - **Empty is a valid answer.** No eligible ad, a refused request from the pre-bid filter, and a timeout all return an empty list with 200. A blocked source learns nothing from the status code.
 
-The events that follow go to the ingestion service (step 2) and carry only the impression token and what the client saw: `POST /v1/events/impression` and `POST /v1/events/click`. Their verdicts are the event filter's job.
+The events that follow go to the ingestion service (step 2) and carry only the impression token and what the client saw: `POST /v1/events/impression` and `POST /v1/events/click`. Deciding whether they count is the event filter's job.
 
 ## 3. Calls the ad server makes
 

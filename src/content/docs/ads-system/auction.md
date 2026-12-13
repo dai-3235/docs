@@ -56,7 +56,7 @@ The price is set at serve time, but the charge happens later, on the event the a
 
 - The auction writes the price, against the signed impression id, into the auction log. The client never carries a price, so it cannot change one.
 - When the impression or click arrives and passes the [event filter](../../ad-event-filter/online-filter/), its spend is the logged price, joined by impression id.
-- The streaming spend counter feeds [pacing](../pacing/) within seconds. The post filter's final verdicts decide what is finally billed.
+- The streaming spend counter feeds [pacing](../pacing/) within seconds. The post filter's final status decides what is finally billed.
 
 For advertisers who optimise for an outcome but pay per impression, the price per impression is the outcome price times the predicted chance, which is exactly why [calibration](../ranking/) is a billing concern and not only a modelling one.
 

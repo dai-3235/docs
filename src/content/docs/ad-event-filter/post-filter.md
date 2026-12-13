@@ -30,10 +30,10 @@ The numbers are the steps of the [high level design](../overview/#3-high-level-d
 
 | | Streaming job | Batch pass |
 | --- | --- | --- |
-| Purpose | Find keys over long-window thresholds, and capped user and campaign pairs, fast enough to stop them online | Decide every event's final verdict, exactly, and finalise each day's spend |
+| Purpose | Find keys over long-window thresholds, and capped user and campaign pairs, fast enough to stop them online | Decide every event's final status, exactly, and finalise each day's spend |
 | Reads | The labelled events topic, seconds behind (step 4) | S3: hourly partitions, plus the previous day for 24-hour windows (step 9) |
 | Exactness | At least once; a duplicate can flag a key slightly early | Exact: distinct event ids, ordered by serve time and event id |
-| Output | Capped pairs and campaign spend into Redis (5), real-time features to the ML Service (6), provisional aggregates to OLAP (7), flags to the [feedback loop](../feedback-and-lists/) | Final verdicts to S3, final aggregates to OLAP (10), daily spend, disclosures and credits to PostgreSQL (11), findings for the feedback loop |
+| Output | Capped pairs and campaign spend into Redis (5), real-time features to the ML Service (6), provisional aggregates to OLAP (7), flags to the [feedback loop](../feedback-and-lists/) | Final status to S3, final aggregates to OLAP (10), daily spend, disclosures and credits to PostgreSQL (11), findings for the feedback loop |
 | Runs | Always | Hourly, provisional; then a final daily pass |
 
 Why both: the streaming job alone cannot be the billing truth without exactly-once machinery and a recount story, and the batch pass alone is hours too slow to protect the online filter. Each is simple because the other exists.
@@ -58,14 +58,14 @@ Spark over S3. A sink writes every labelled event from Kafka to S3 as columnar f
 
 Each pass runs the same steps over its hours:
 
-1. **Deduplicate** by event id, keeping the earliest receive time. A retried batch and a collector that stored an event twice both disappear here, and late copies are anti-joined against earlier days' final verdicts.
+1. **Deduplicate** by event id, keeping the earliest receive time. A retried batch and a collector that stored an event twice both disappear here, and late copies are anti-joined against earlier days' final status.
 2. **General invalid traffic again**, with the newest lists. An IP range added to the data centre list at noon also removes the morning's events from that range. Each removal records the list version that caught it.
 3. **Long-window counts**, exact, up to 24 hours, by user, IP, device and ad. The previous day's last 24 hours come from a small carry-over table, not a rescan.
 4. **Sophisticated invalid traffic.** Patterns no single call can see: many users on one device, one user hopping between distant locations in minutes, clicks without a preceding impression, click timing too regular for a person, installs from device farms. These are models and joins over the whole day, which is why they live here.
 5. **Frequency caps, exactly.** Logged-out impressions are keyed by device, as online, and skipped when there is neither a user nor a device. For each user and campaign, order the valid impressions by serve time, then event id, and number them within the window. Every impression past N is valid but not billable. The order is fixed by data, so a rerun gives the same answer.
-6. **Write final verdicts**, one row per event with its reason and the rule and list versions, back to S3. Then write final aggregates to OLAP, replacing the provisional rows for the same campaign and hour (step 10), and each day's spend, disclosure totals and credits to the PostgreSQL billing ledger (step 11).
+6. **Write the final status**, one row per event with its reason and the rule and list versions, back to S3. Then write final aggregates to OLAP, replacing the provisional rows for the same campaign and hour (step 10), and each day's spend, disclosure totals and credits to the PostgreSQL billing ledger (step 11).
 
-The hourly pass gives provisional numbers for reports. Budget pacing does not wait for it: it steers on a streaming spend counter, seconds behind, and the batch passes correct spend afterwards. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and finalises the day's spend (by 06:00 the next day, target). Its verdicts replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
+The hourly pass gives provisional numbers for reports. Budget pacing does not wait for it: it steers on a streaming spend counter, seconds behind, and the batch passes correct spend afterwards. The final daily pass runs after a margin for pipeline lag (2 hours, assumption) and finalises the day's spend (by 06:00 the next day, target). Its statuses replace the online ones for billing, and they never change afterwards: events that arrive later go to a late ledger and are judged against them ([late events and dedupe](../late-events/)).
 
 ### How billing actually closes
 
@@ -80,7 +80,7 @@ Steps 2 to 4 run before step 5, so only valid impressions count toward a cap. A 
 
 ## 4. Where the online and offline answers differ
 
-Every difference between the online verdict and the final one is a measurement of the online filter.
+Every difference between the online status and the final one is a measurement of the online filter.
 
 | Difference | Usual cause | What to do |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ Partitions and Flink's maximum parallelism are the things sized up front. Adding
 | Catch-up false positives | A backlog drained in seconds looks like a burst | Count by serve time only |
 | Slow restarts | Each deploy or failure restores state and stalls flags | Incremental checkpoints, local recovery from task managers' disks, deploys from a savepoint |
 | Final pass late | Threshold charges and reports run on provisional numbers for longer; near month end, the invoice is at risk | Alert on the pass's start and progress against its deadline; size for the worst day, not the average |
-| A bad list version | The batch removes real traffic in bulk | Final verdicts keep the list version, so a rerun with the fixed list restores them; after the invoice, they come back as a credit |
+| A bad list version | The batch removes real traffic in bulk | The final status keeps the list version, so a rerun with the fixed list restores them; after the invoice, they come back as a credit |
 
 ## 7. Limits
 
@@ -124,7 +124,7 @@ Partitions and Flink's maximum parallelism are the things sized up front. Adding
 
 ## What to do on Monday
 
-Join a day of online verdicts to the final ones and count the four kinds of difference in section 4, by rule. That table tells you where the online filter is weakest, and it costs one query.
+Join a day of online statuses to the final ones and count the four kinds of difference in section 4, by rule. That table tells you where the online filter is weakest, and it costs one query.
 
 ## Sources
 

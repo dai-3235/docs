@@ -1,5 +1,5 @@
 ---
-title: "Online filter: a verdict on every event, in the call"
+title: "Online filter: a status for every event, in the call"
 description: "The real-time half of the ad event filter: lists and rules in memory, short-window counts and frequency caps in Redis, Finagle threading and no queue on the path."
 draft: false
 sidebar:
@@ -18,21 +18,21 @@ flowchart LR
   AS -- "ad served" --> EC["Event collectors"]
   EC -- "filterEvents, batch" --> F["Online event filter<br/>Finatra ThriftMux"]
   F -- "increments and cap checks,<br/>one round trip per node" --> C
-  F -- "verdicts" --> EC
-  EC -- "events with verdicts" --> K["Kafka"]
+  F -- "statuses" --> EC
+  EC -- "events with statuses" --> K["Kafka"]
   BG["Rules, lists, flags<br/>background subscription"] -.-> AS
   BG -.-> F
 ```
 
 On the event filter's path: its memory and one pipelined round trip to Redis. Not on the path: Kafka, S3, the list sources, PostgreSQL. Rules, lists and flags arrive in the background, on a thread of their own, and are swapped into memory whole. If that background feed stops, the filter keeps answering from the last versions it has; it never waits for a new one.
 
-The collector stores each event with its verdict after the call. The filter writes nothing anywhere, so there is no write that can slow the call and no event that can be lost between verdict and storage.
+The collector stores each event with its status after the call. The filter writes nothing anywhere, so there is no write that can slow the call and no event that can be lost between decision and storage.
 
 ## 2. The pre-bid filter, in the ad server
 
 The pre-bid filter runs on the ad request, before an ad is chosen. A request it refuses gets no ad, so it creates no impression, no click and nothing for the queue or the post filter to remove later. It is the cheapest place to stop invalid traffic, and the only one that saves the ad slot.
 
-**In the ad server's own process.** Its checks are the event filter's steps 1 and 2 below: reference lists and flags. Those are memory lookups that take microseconds, so the ad server holds the same versioned lists and flags itself, through a shared library and the same background subscription. A remote call to another service would add a network hop, a failure mode and a capacity tier to the serving path, all to answer a lookup that costs less than the call. The price is memory in every ad server pod, a few megabytes of lists plus the bounded flag set, and one library both sides must keep in step. The verdict records the list version, so a mismatch shows.
+**In the ad server's own process.** Its checks are the event filter's steps 1 and 2 below: reference lists and flags. Those are memory lookups that take microseconds, so the ad server holds the same versioned lists and flags itself, through a shared library and the same background subscription. A remote call to another service would add a network hop, a failure mode and a capacity tier to the serving path, all to answer a lookup that costs less than the call. The price is memory in every ad server pod, a few megabytes of lists plus the bounded flag set, and one library both sides must keep in step. Each status records the list version, so a mismatch shows.
 
 **One remote call, for frequency caps.** Caps are state per user, so they live in [Redis](#5-frequency-caps-online), not in the ad server. The ad server runs `checkCaps`, a read-only script on the user's slot, with the user, or the device for logged-out traffic, and the candidate campaigns. It answers which candidates are at their cap, and the ad server leaves them out of the auction. It never puts one campaign in two slots of the same request.
 
@@ -115,7 +115,7 @@ What the online cap gets wrong, and who fixes it:
 | --- | --- | --- |
 | A collector retries a batch | Mostly caught: each cap entry keeps a hash of its impression id, so the retried impression is skipped | The post filter, which counts distinct event ids |
 | A Redis primary fails | Writes its replica had not received are lost; for the seconds the failover takes, calls to that shard fail open | Within a minute, capped pairs from Flink (step 5 in the [overview](../overview/)); for billing, the post filter |
-| An impression arrives late, out of order | Counted at its serve time if still inside the cap window | The post filter, which judges it against final verdicts ([late events](../late-events/)) |
+| An impression arrives late, out of order | Counted at its serve time if still inside the cap window | The post filter, which judges it against the final status ([late events](../late-events/)) |
 
 ## 6. Threading: Finagle's I/O threads are not your threads
 
@@ -142,12 +142,12 @@ Virtual threads don't change this picture. They make blocking code cheap to run 
 
 | Problem | What you see | What the design does |
 | --- | --- | --- |
-| Slow Redis shard | Every batch touching its keys waits | A 5 ms timeout (target) on the Redis call, then verdicts from steps 1 to 3 only, marked partial. Redis Cluster promotes a failed primary's replica |
+| Slow Redis shard | Every batch touching its keys waits | A 5 ms timeout (target) on the Redis call, then statuses from steps 1 to 3 only, marked partial. Redis Cluster promotes a failed primary's replica |
 | A shard loses both primary and replica | Bursts and caps for its keys reset | Accepted: short windows refill in 10 minutes, capped pairs come back from Flink, and the post filter catches the rest |
 | Background feed stalls | Lists and flags stop updating | Keep answering from the last versions; alert on the age of each version, not on the feed's errors |
 | Retry storms from collectors | A slow filter gets retried and gets slower | Finagle retry budgets on the collectors; a concurrency limit on the filter so overload is rejected at once with a nack |
 | Logged-out traffic on caps | One Redis shard pegged by user "unknown" | Key by device when there is no user; skip caps when there is neither |
-| A whole batch fails | A decode error or a rule that throws | Return "unevaluated" for the affected events, never an error. The post filter judges them |
+| A whole batch fails | A decode error or a rule that throws | Return "unchecked" for the affected events, never an error. The post filter judges them |
 | A big key or a slow script | One Redis shard stalls, and every key on it waits | Fixed-size structures per key, scripts with bounded work, and alerts on Redis's slow log and latency monitor |
 
 Finagle defaults that matter here, from its docs: a client's request timeout is unbounded by default; retries draw from a budget of about 20% of requests plus 10 a second; a server's concurrency limit is off by default. Set all three. On the Redis client, set a command timeout and never let it retry an increment.
@@ -156,7 +156,7 @@ Finagle defaults that matter here, from its docs: a client's request timeout is 
 
 | Operation | Direction | Input | Result | Safe to repeat |
 | --- | --- | --- | --- | --- |
-| `filterEvents` (Thrift) | Collector to filter | batch of events | verdict per event, partial flag, rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
+| `filterEvents` (Thrift) | Collector to filter | batch of events | a status and reason per event, a partial flag, the rule and list versions | Yes; online counts may double, and the post filter counts distinct events |
 | `checkCaps` (Redis script) | Ad server to Redis | user or device, candidate campaigns and their caps | the campaigns at their cap | Yes |
 | `countAndCheck` (Redis script) | Filter to Redis, one call per key, pipelined per node | combined increments, cap checks and releases for one user or IP | short-window counts and over-cap answers | No; the filter does not retry it |
 

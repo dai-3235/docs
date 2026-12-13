@@ -1,6 +1,6 @@
 ---
 title: "Feedback loop and reference lists"
-description: "How post-filter findings and reference lists such as data centre IP ranges reach every online filter pod within a minute, safely, and without touching the verdict path."
+description: "How post-filter findings and reference lists such as data centre IP ranges reach every online filter pod within a minute, safely, and without touching the hot path."
 draft: false
 sidebar:
   label: Feedback and lists
@@ -52,7 +52,7 @@ A small Finatra HTTP service with one job: turn many sources into one versioned 
 
 1. **Fetch** every source on its own schedule or notification, and keep the raw copy with its time.
 2. **Merge** into one set per kind, with the source of every entry. Apply exceptions, entries that must never be blocked, last.
-3. **Diff and shadow.** Compare the new version with the live one, and evaluate it against a sample of the last hour's events. If it would change the verdict on more than 0.5% of traffic (assumption), or touch an address range on the protected list, hold it for an analyst.
+3. **Diff and shadow.** Compare the new version with the live one, and evaluate it against a sample of the last hour's events. If it would change the status of more than 0.5% of traffic (assumption), or touch an address range on the protected list, hold it for an analyst.
 4. **Publish** the version on a compacted topic, as a manifest plus chunks, so a new pod can load the whole current list from the topic alone.
 5. **Record** who approved which version and why. The MRC rules ask for exactly this kind of change control.
 
@@ -60,11 +60,11 @@ The protected list matters most. A mobile carrier's shared NAT addresses, a larg
 
 ## 4. In the ad server and online pods
 
-The ad servers and the online filter pods load lists and flags the same way, through one shared library. One background thread per pod reads the flags and lists topics. Nothing on the verdict path waits for it.
+The ad servers and the online filter pods load lists and flags the same way, through one shared library. One background thread per pod reads the flags and lists topics. Nothing on the hot path waits for it.
 
 - **IP ranges** are compiled into sorted, non-overlapping arrays of range starts and ends, IPv4 as `long`s and IPv6 as pairs of `long`s. A lookup is a binary search: a few hundred thousand ranges take under 20 comparisons.
 - **User agent patterns** are compiled into one matcher that checks all patterns in a single pass over the string.
-- **Swap whole.** The compiled list goes behind one `volatile` reference. A batch reads the reference once, so it is judged by exactly one version, and every verdict records that version.
+- **Swap whole.** The compiled list goes behind one `volatile` reference. A batch reads the reference once, so it is judged by exactly one version, and every status records that version.
 - **Flags** go into the flag set, a `ConcurrentHashMap` with this thread as its only writer, with expiry checked on read.
 - **Readiness.** A new pod is not ready until it has loaded the current version of every list and caught up on flags.
 
@@ -79,7 +79,7 @@ Capped pairs take a shorter path. Flink writes them straight into the user's cap
 | A duplicate in the stream flags a key early | Flags expire; the batch pass judges every event again, so a false flag costs serving, not billing |
 | Sophisticated detection is reverse-engineered | Findings that would reveal how they were found are applied silently: the event is accepted and not billed, rather than blocked before the ad is served |
 
-The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online verdict is invisible to the traffic source; a pre-bid refusal is not. So every flag carries a class, general or sophisticated. The event filters use both; the pre-bid filter in the ad server uses only general flags.
+The last row comes from the MRC rules: blocking up front tells the source it was caught, and detection that is visible stops working. An online status is invisible to the traffic source; a pre-bid refusal is not. So every flag carries a class, general or sophisticated. The event filters use both; the pre-bid filter in the ad server uses only general flags.
 
 ## 6. What the loop is worth: quality and revenue
 
@@ -98,7 +98,7 @@ Where the revenue comes from:
 - **Compliance stays sellable.** Buyers that require MRC or TAG practices can keep buying ([compliance](../compliance/)).
 - **False blocks are found and undone.** The same loop measures the other direction: events the fast filters refused that the batch pass judges valid. Each one was a real impression given up. Watch them by rule and list version and roll back a bad version within minutes, because a false block is the most expensive mistake the system can make.
 
-Two numbers measure the loop, both from joining the fast filters' decisions to the batch pass's final verdicts:
+Two numbers measure the loop, both from joining the fast filters' decisions to the batch pass's final status:
 
 1. **Pre-bid catch rate.** Of all the traffic the batch pass finally judges invalid, the share the pre-bid filter had already refused. The loop's job is to raise it.
 2. **False block rate.** Of everything the fast filters refused, the share the batch pass judges valid. This is the limit on how far the catch rate can be pushed.

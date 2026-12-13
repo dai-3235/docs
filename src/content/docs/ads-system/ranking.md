@@ -51,7 +51,7 @@ A content ranker only needs the right order. An ads ranker needs the right numbe
 
 ## 5. Training data
 
-- **Labels come from final verdicts.** An impression or click the [post filter](../../ad-event-filter/post-filter/) judged invalid is not a label. Training on bot clicks teaches the model to show ads to bots.
+- **Labels come from the final status.** An impression or click the [post filter](../../ad-event-filter/post-filter/) judged invalid is not a label. Training on bot clicks teaches the model to show ads to bots.
 - **Conversions are late.** A purchase can follow a click by days. A model trained only on what has arrived so far learns that recent ads convert badly. Either wait for the attribution window before using a day's data, or train on fresh data with a correction for labels that have not arrived yet.
 - **Position bias.** Ads higher in the feed get more clicks for being higher. Log the position and include it in training, then score at a fixed position when ranking.
 - **Freshness.** Retrain or fine-tune often enough that new ads and shifting interests are learned within hours, not weeks.
