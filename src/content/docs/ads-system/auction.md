@@ -4,7 +4,7 @@ description: "How advertisers bid in a social feed ads system, how the platform 
 draft: false
 sidebar:
   label: Bidding and auction
-  order: 4
+  order: 5
 ---
 
 The auction is the smallest piece of code in the ad request and the one with the most consequences. It takes the ranked candidates, decides which fill this feed load's slots, and sets what each winner pays. Every advertiser's cost, and the platform's revenue, comes out of these few microseconds.

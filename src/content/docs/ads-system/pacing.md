@@ -4,7 +4,7 @@ description: "How an ads system spends each campaign's daily budget smoothly acr
 draft: false
 sidebar:
   label: Pacing
-  order: 5
+  order: 6
 ---
 
 An advertiser with a daily budget wants it spent across the whole day, on the best opportunities, and not a cent more than agreed. Left alone, a good ad spends its whole budget in the first hours and misses the evening. Pacing is the control loop that prevents that. It looks simple and is where most of the system's distributed-systems problems meet: a delayed signal, a global budget spent locally in three data centres, and money already committed that has not been counted yet.

@@ -4,7 +4,7 @@ description: "How an ads system predicts the chance a person acts on each candid
 draft: false
 sidebar:
   label: Ranking
-  order: 3
+  order: 4
 ---
 
 Retrieval hands over a few thousand ads this person may see. Ranking decides which are worth the slot. It predicts how likely this person is to take the action each advertiser pays for, and the [auction](../auction/) multiplies that prediction by the bid. That multiplication is the whole reason ranking is harder in ads than in a content feed: the prediction is not just an order, it is a price.
