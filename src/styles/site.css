@@ -695,3 +695,7 @@ a {
   width: 0.9em;
   height: 0.9em;
 }
+
+.article :not(pre) > code {
+  overflow-wrap: anywhere;
+}
